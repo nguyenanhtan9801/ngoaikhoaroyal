@@ -4551,6 +4551,7 @@ export const FinancePayrollTab: React.FC<FinancePayrollTabProps> = ({
       {activeSection === 'partnership' && (
         <PartnershipReportTab
           store={store}
+          currentUser={currentUser}
           selectedCampusId={selectedCampusId}
           selectedTermId={selectedTermId}
         />
