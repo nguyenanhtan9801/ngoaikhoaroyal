@@ -1403,9 +1403,13 @@ export const FinancePayrollTab: React.FC<FinancePayrollTabProps> = ({
                         const enr = store.enrollments.find(
                           e => e.student_id === invoice.student_id && e.class_id === invoice.class_id && e.status !== 'trial_dropped'
                         );
-                        const regSessions = invoice.registered_sessions || enr?.registered_sessions || cls?.total_sessions || 24;
-                        const totalSessions = invoice.total_class_sessions || cls?.total_sessions || 24;
-                        const isMidCourse = invoice.is_prorated ?? (regSessions < totalSessions);
+                        const regSessions = enr?.registered_sessions ?? invoice.registered_sessions ?? '—';
+                        const totalSessions = invoice.total_class_sessions ?? cls?.total_sessions ?? '—';
+                        const isMidCourse =
+                          invoice.is_prorated ??
+                          (typeof regSessions === 'number' &&
+                            typeof totalSessions === 'number' &&
+                            regSessions < totalSessions);
                         const clsDays = getClassDaysOfWeek(cls, store.timeSlots);
                         const studentDays = invoice.enrolled_days_of_week || enr?.enrolled_days_of_week || clsDays;
                         const isPartialWeek =
@@ -1646,9 +1650,13 @@ export const FinancePayrollTab: React.FC<FinancePayrollTabProps> = ({
                             const enr = store.enrollments.find(
                               e => e.student_id === invoice.student_id && e.class_id === invoice.class_id && e.status !== 'trial_dropped'
                             );
-                            const regSessions = invoice.registered_sessions || enr?.registered_sessions || cls?.total_sessions || 24;
-                            const totalSessions = invoice.total_class_sessions || cls?.total_sessions || 24;
-                            const isMidCourse = invoice.is_prorated ?? (regSessions < totalSessions);
+                            const regSessions = enr?.registered_sessions ?? invoice.registered_sessions ?? '—';
+                            const totalSessions = invoice.total_class_sessions ?? cls?.total_sessions ?? '—';
+                            const isMidCourse =
+                              invoice.is_prorated ??
+                              (typeof regSessions === 'number' &&
+                                typeof totalSessions === 'number' &&
+                                regSessions < totalSessions);
                             const clsDays = getClassDaysOfWeek(cls, store.timeSlots);
                             const studentDays = invoice.enrolled_days_of_week || enr?.enrolled_days_of_week || clsDays;
                             const isPartialWeek =

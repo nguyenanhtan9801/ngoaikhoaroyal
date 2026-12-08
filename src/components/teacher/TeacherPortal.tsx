@@ -1196,20 +1196,27 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         return nextWithAudit;
       });
 
-      // Đồng bộ trực tiếp lên bảng attendance_records trên Supabase để đảm bảo lưu tức thì
+      // Đồng bộ trực tiếp lên bảng attendance_records trên Supabase theo (student_id, class_id, session_date) để không tạo bản ghi trùng
       if (supabase) {
-        const dbPayload = newAttendanceRows.map(a => ({
-          id: a.id,
-          session_id: a.session_id || '',
-          class_id: a.class_id,
-          student_id: a.student_id,
-          session_date: a.session_date,
-          status: a.status,
-          note: a.note || '',
-          uploaded_by: a.uploaded_by || a.recorded_by || currentUser.id,
-          uploaded_at: a.uploaded_at || nowIso,
-        }));
-        await supabase.from('attendance_records').upsert(dbPayload, { onConflict: 'id' });
+        const dedupPayloadMap = new Map<string, any>();
+        newAttendanceRows.forEach(a => {
+          const cleanDate = String(a.session_date).split('T')[0];
+          dedupPayloadMap.set(`${a.student_id}__${a.class_id}__${cleanDate}`, {
+            id: a.id,
+            session_id: a.session_id || '',
+            class_id: a.class_id,
+            student_id: a.student_id,
+            session_date: cleanDate,
+            status: a.status,
+            note: a.note || '',
+            uploaded_by: a.uploaded_by || a.recorded_by || currentUser.id,
+            uploaded_at: a.uploaded_at || nowIso,
+          });
+        });
+        const dbPayload = Array.from(dedupPayloadMap.values());
+        await supabase
+          .from('attendance_records')
+          .upsert(dbPayload, { onConflict: 'student_id,class_id,session_date' });
       }
 
       setLastSavedAtText(formatVnTimeHms(Date.now() + serverOffsetMs));

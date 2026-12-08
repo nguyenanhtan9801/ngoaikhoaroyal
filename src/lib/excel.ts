@@ -1117,7 +1117,10 @@ export async function parseMasterExcelFile(
               id: String(r['ID Ghi Danh'] || r['id'] || `enr_imp_${idx + 1}`).trim(),
               student_id: matchedStu?.id || rawStu,
               class_id: matchedCls?.id || rawCls,
-              registered_sessions: Number(r['Số Buổi Đăng Ký'] || matchedCls?.total_sessions || 24) || 24,
+              registered_sessions:
+                r['Số Buổi Đăng Ký'] !== undefined && r['Số Buổi Đăng Ký'] !== null && String(r['Số Buổi Đăng Ký']).trim() !== '' && Number.isFinite(Number(r['Số Buổi Đăng Ký']))
+                  ? Number(r['Số Buổi Đăng Ký'])
+                  : null,
               joined_date: normalizeDateISO(r['Ngày Bắt Đầu Học'] || r['Ngày Bắt Đầu'] || '2026-09-01'),
               enrolled_days_of_week: rawDays.length > 0 ? rawDays : matchedCls?.days_of_week,
               is_partial_schedule: isPartial,
@@ -1236,7 +1239,10 @@ export async function parseMasterExcelFile(
               invoice_code: String(r['Số Hóa Đơn'] || r['invoice_code']).trim(),
               student_id: matchedStu?.id || rawStu,
               class_id: matchedCls?.id || rawCls,
-              registered_sessions: Number(r['Số Buổi Tính Phí'] || 24),
+              registered_sessions:
+                r['Số Buổi Tính Phí'] !== undefined && r['Số Buổi Tính Phí'] !== null && String(r['Số Buổi Tính Phí']).trim() !== '' && Number.isFinite(Number(r['Số Buổi Tính Phí']))
+                  ? Number(r['Số Buổi Tính Phí'])
+                  : undefined,
               session_rate: Number(r['Đơn Giá 1 Buổi (VNĐ)'] || 166250),
               gross_amount: gross,
               credit_deducted: creditDed,

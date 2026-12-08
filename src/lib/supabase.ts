@@ -1591,7 +1591,10 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
           id: e.id,
           student_id: e.student_id,
           class_id: e.class_id,
-          registered_sessions: e.registered_sessions || 24,
+          registered_sessions:
+            e.registered_sessions !== null && e.registered_sessions !== undefined
+              ? e.registered_sessions
+              : null,
           ...(resolvedJoinedDate ? { joined_date: resolvedJoinedDate } : {}),
           ...(e.start_date !== undefined ? { start_date: normalizeDateStr(e.start_date) || null } : {}),
           ...(e.ended_on !== undefined ? { ended_on: normalizeDateStr(e.ended_on) || null } : {}),
@@ -1626,20 +1629,27 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
       return Array.from(dedupMap.values());
     }
 
-    case 'attendance_records':
-      return (store.attendance || store.attendanceRecords || []).map(a => ({
-        id: a.id,
-        session_id: a.session_id || '',
-        class_id: a.class_id,
-        student_id: a.student_id,
-        session_date: a.session_date,
-        status: a.status || 'present',
-        note: a.note || '',
-        proof_file_name: a.proof_file_name || null,
-        proof_url: a.proof_url && !a.proof_url.startsWith('data:') ? a.proof_url : null,
-        uploaded_by: a.uploaded_by || a.recorded_by || null,
-        uploaded_at: a.uploaded_at || null,
-      }));
+    case 'attendance_records': {
+      const dedupAttendance = new Map<string, any>();
+      (store.attendance || store.attendanceRecords || []).forEach(a => {
+        if (!a || !a.student_id || !a.class_id || !a.session_date) return;
+        const cleanDate = normalizeDateStr(a.session_date) || String(a.session_date).split('T')[0];
+        dedupAttendance.set(`${a.student_id}__${a.class_id}__${cleanDate}`, {
+          id: a.id,
+          session_id: a.session_id || '',
+          class_id: a.class_id,
+          student_id: a.student_id,
+          session_date: cleanDate,
+          status: a.status || 'present',
+          note: a.note || '',
+          proof_file_name: a.proof_file_name || null,
+          proof_url: a.proof_url && !a.proof_url.startsWith('data:') ? a.proof_url : null,
+          uploaded_by: a.uploaded_by || a.recorded_by || null,
+          uploaded_at: a.uploaded_at || null,
+        });
+      });
+      return Array.from(dedupAttendance.values());
+    }
 
     case 'teacher_work_sessions':
       return (store.teacherAttendance || []).map(ta => ({
@@ -1679,8 +1689,8 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
         invoice_code: inv.invoice_code,
         student_id: inv.student_id,
         class_id: inv.class_id,
-        registered_sessions: inv.registered_sessions || 24,
-        total_class_sessions: inv.total_class_sessions || 24,
+        registered_sessions: inv.registered_sessions ?? null,
+        total_class_sessions: inv.total_class_sessions ?? null,
         session_rate: inv.session_rate || 166250,
         gross_amount: inv.gross_amount || 0,
         credit_deducted: inv.credit_deducted || 0,
@@ -1935,7 +1945,12 @@ export async function pushSingleTableToSupabase(
   }
 
   try {
-    const conflictTarget = safeTableName === 'enrollments' ? 'student_id,class_id' : 'id';
+    const conflictTarget =
+      safeTableName === 'enrollments'
+        ? 'student_id,class_id'
+        : safeTableName === 'attendance_records'
+        ? 'student_id,class_id,session_date'
+        : 'id';
     const { error, status } = await client.from(safeTableName).upsert(rows, { onConflict: conflictTarget });
     if (error) {
       if (isSupabase4xxError(error, status)) {
@@ -2136,7 +2151,13 @@ export async function pullAllTablesFromSupabase(
               id: r.id,
               student_id: r.student_id,
               class_id: r.class_id,
-              registered_sessions: Number(r.registered_sessions) || 24,
+              registered_sessions:
+                r.registered_sessions !== null &&
+                r.registered_sessions !== undefined &&
+                r.registered_sessions !== '' &&
+                Number.isFinite(Number(r.registered_sessions))
+                  ? Number(r.registered_sessions)
+                  : null,
               joined_date:
                 normalizeDateStr(r.joined_date) ||
                 normalizeDateStr(r.start_date) ||
@@ -2218,8 +2239,20 @@ export async function pullAllTablesFromSupabase(
             invoice_code: r.invoice_code,
             student_id: r.student_id,
             class_id: r.class_id,
-            registered_sessions: Number(r.registered_sessions) || 24,
-            total_class_sessions: Number(r.total_class_sessions) || 24,
+            registered_sessions:
+              r.registered_sessions !== null &&
+              r.registered_sessions !== undefined &&
+              r.registered_sessions !== '' &&
+              Number.isFinite(Number(r.registered_sessions))
+                ? Number(r.registered_sessions)
+                : undefined,
+            total_class_sessions:
+              r.total_class_sessions !== null &&
+              r.total_class_sessions !== undefined &&
+              r.total_class_sessions !== '' &&
+              Number.isFinite(Number(r.total_class_sessions))
+                ? Number(r.total_class_sessions)
+                : undefined,
             session_rate: Number(r.session_rate) || 166250,
             gross_amount: Number(r.gross_amount) || 0,
             credit_deducted: Number(r.credit_deducted) || 0,
@@ -2588,7 +2621,13 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
         id: r.id,
         student_id: r.student_id,
         class_id: r.class_id,
-        registered_sessions: Number(r.registered_sessions || r.total_sessions) || 24,
+        registered_sessions:
+          r.registered_sessions !== null &&
+          r.registered_sessions !== undefined &&
+          r.registered_sessions !== '' &&
+          Number.isFinite(Number(r.registered_sessions))
+            ? Number(r.registered_sessions)
+            : null,
         joined_date:
           normalizeDateStr(r.joined_date) ||
           normalizeDateStr(r.start_date) ||
@@ -2698,8 +2737,20 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
         parent_phone: r.students?.parent_phone || r.parent_phone || undefined,
         students: r.students || undefined,
         extracurricular_classes: r.extracurricular_classes || undefined,
-        registered_sessions: Number(r.registered_sessions) || 24,
-        total_class_sessions: Number(r.total_class_sessions) || 24,
+        registered_sessions:
+          r.registered_sessions !== null &&
+          r.registered_sessions !== undefined &&
+          r.registered_sessions !== '' &&
+          Number.isFinite(Number(r.registered_sessions))
+            ? Number(r.registered_sessions)
+            : undefined,
+        total_class_sessions:
+          r.total_class_sessions !== null &&
+          r.total_class_sessions !== undefined &&
+          r.total_class_sessions !== '' &&
+          Number.isFinite(Number(r.total_class_sessions))
+            ? Number(r.total_class_sessions)
+            : undefined,
         session_rate: Number(r.session_rate) || 166250,
         gross_amount: Number(r.gross_amount) || 0,
         credit_deducted: Number(r.credit_deducted) || 0,
@@ -3108,10 +3159,26 @@ export async function syncStoreDeltaToSupabase(
       }
 
       if (toUpsertIds.size > 0) {
-        const rowsToUpsert = nextSerialized.filter(r => toUpsertIds.has(String(r.id)));
+        const rawRowsToUpsert = nextSerialized.filter(r => toUpsertIds.has(String(r.id)));
+        const rowsToUpsert =
+          table === 'attendance_records'
+            ? Array.from(
+                rawRowsToUpsert
+                  .reduce((m, row) => {
+                    m.set(`${row.student_id}__${row.class_id}__${row.session_date}`, row);
+                    return m;
+                  }, new Map<string, any>())
+                  .values()
+              )
+            : rawRowsToUpsert;
         if (rowsToUpsert.length > 0) {
           emitSupabaseSyncStatus('syncing', `Đang đồng bộ bảng ${table}...`);
-          const conflictTarget = table === 'enrollments' ? 'student_id,class_id' : 'id';
+          const conflictTarget =
+            table === 'enrollments'
+              ? 'student_id,class_id'
+              : table === 'attendance_records'
+              ? 'student_id,class_id,session_date'
+              : 'id';
           Promise.resolve(
             client
               .from(table)

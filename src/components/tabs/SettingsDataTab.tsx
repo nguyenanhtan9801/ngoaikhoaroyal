@@ -2237,7 +2237,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               id: e.id,
               student_id: e.student_id,
               class_id: e.class_id,
-              registered_sessions: e.registered_sessions || 24,
+              registered_sessions: e.registered_sessions ?? null,
               joined_date: e.joined_date || e.start_date || '',
               ended_on: e.ended_on || null,
               end_reason: e.end_reason || null,
@@ -2246,25 +2246,35 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               is_trial: Boolean(e.is_trial),
               status: e.status || 'active'
             }));
-            await client.from('enrollments').upsert(enrollmentsPayload, { onConflict: 'id' });
+            await client.from('enrollments').upsert(enrollmentsPayload, { onConflict: 'student_id,class_id' });
           }
 
-          // 8. Đẩy điểm danh nếu có
+          // 8. Đẩy điểm danh nếu có (upsert theo student_id, class_id, session_date)
           if (result.data.attendance && result.data.attendance.length > 0) {
-            const attendancePayload = result.data.attendance.map((a: any) => ({
-              id: a.id,
-              session_id: a.session_id || '',
-              class_id: a.class_id,
-              student_id: a.student_id,
-              session_date: a.session_date,
-              status: a.status || 'present',
-              note: a.note || '',
-              proof_file_name: a.proof_file_name || null,
-              proof_url: a.proof_url && !a.proof_url.startsWith('data:') ? a.proof_url : null,
-              uploaded_by: a.uploaded_by || null,
-              uploaded_at: a.uploaded_at || null
-            }));
-            await client.from('attendance_records').upsert(attendancePayload, { onConflict: 'id' });
+            const attDedupMap = new Map<string, any>();
+            result.data.attendance.forEach((a: any) => {
+              if (!a?.student_id || !a?.class_id || !a?.session_date) return;
+              const cleanDate = String(a.session_date).split('T')[0];
+              attDedupMap.set(`${a.student_id}__${a.class_id}__${cleanDate}`, {
+                id: a.id,
+                session_id: a.session_id || '',
+                class_id: a.class_id,
+                student_id: a.student_id,
+                session_date: cleanDate,
+                status: a.status || 'present',
+                note: a.note || '',
+                proof_file_name: a.proof_file_name || null,
+                proof_url: a.proof_url && !a.proof_url.startsWith('data:') ? a.proof_url : null,
+                uploaded_by: a.uploaded_by || null,
+                uploaded_at: a.uploaded_at || null
+              });
+            });
+            const attendancePayload = Array.from(attDedupMap.values());
+            if (attendancePayload.length > 0) {
+              await client
+                .from('attendance_records')
+                .upsert(attendancePayload, { onConflict: 'student_id,class_id,session_date' });
+            }
           }
 
           // 9. Đẩy chấm công giáo viên nếu có
@@ -2302,8 +2312,8 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               invoice_code: inv.invoice_code,
               student_id: inv.student_id,
               class_id: inv.class_id,
-              registered_sessions: inv.registered_sessions || 24,
-              total_class_sessions: inv.total_class_sessions || 24,
+              registered_sessions: inv.registered_sessions ?? null,
+              total_class_sessions: inv.total_class_sessions ?? null,
               session_rate: inv.session_rate || 166250,
               gross_amount: inv.gross_amount || 0,
               credit_deducted: inv.credit_deducted || 0,

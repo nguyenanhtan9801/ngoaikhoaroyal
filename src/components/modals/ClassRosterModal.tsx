@@ -101,9 +101,12 @@ export const ClassRosterModal: React.FC<ClassRosterModalProps> = ({
               student_id: r.student_id,
               class_id: r.class_id,
               registered_sessions:
-                Number(r.registered_sessions || r.total_sessions) ||
-                existing?.registered_sessions ||
-                24,
+                r.registered_sessions !== null &&
+                r.registered_sessions !== undefined &&
+                r.registered_sessions !== '' &&
+                Number.isFinite(Number(r.registered_sessions))
+                  ? Number(r.registered_sessions)
+                  : existing?.registered_sessions ?? null,
               joined_date:
                 (r.joined_date ? String(r.joined_date).split('T')[0] : '') ||
                 (r.start_date ? String(r.start_date).split('T')[0] : '') ||
@@ -306,7 +309,7 @@ export const ClassRosterModal: React.FC<ClassRosterModalProps> = ({
         'Lớp Chính Khóa': row.student?.regular_class || '',
         'SĐT Phụ Huynh': row.student?.parent_phone || '',
         'Lịch Học': formatDaysListLabel(row.studentDays),
-        'Số Buổi ĐK': row.enrollment.registered_sessions || classItem.total_sessions || 0,
+        'Số Buổi ĐK': row.enrollment.registered_sessions ?? '—',
         'Ngày Bắt Đầu': formatDateVN(getEnrollmentStartDate(row.enrollment, classItem)),
         'Trạng Thái': row.statusDisplay.label,
         'Lớp Đã Xếp Tiếp': row.promotedInfo
@@ -591,7 +594,7 @@ export const ClassRosterModal: React.FC<ClassRosterModalProps> = ({
                     </td>
                     <td className="py-3 px-4 text-slate-300">
                       <div className="font-semibold text-slate-200">
-                        {formatDaysListLabel(row.studentDays)} ({row.enrollment.registered_sessions || classItem.total_sessions || 0} buổi)
+                        {formatDaysListLabel(row.studentDays)} ({row.enrollment.registered_sessions ?? '—'} buổi)
                       </div>
                       {getEnrollmentStartDate(row.enrollment, classItem) && (
                         <div className="text-[11px] text-slate-400 font-mono mt-0.5">

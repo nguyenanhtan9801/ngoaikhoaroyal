@@ -218,22 +218,30 @@ export async function syncStoreToSupabase(
 
     // 8. Attendance Records (Sanitized without heavy Base64)
     onProgress?.({ currentTable: 'attendance_records', progressPercent: 90 });
-    const attendanceRows = (store.attendance || []).map(a => ({
-      id: a.id,
-      session_id: a.session_id || null,
-      class_id: a.class_id,
-      student_id: a.student_id,
-      session_date: a.session_date,
-      status: a.status,
-      note: a.note || null,
-      proof_file_name: a.proof_file_name || null,
-      proof_url: a.proof_url || null,
-      proof_base64: null, // Không lưu base64 nặng lên database để tối ưu dung lượng
-      uploaded_at: a.uploaded_at || null,
-      uploaded_by: a.uploaded_by || null,
-    }));
+    const attendanceMap = new Map<string, any>();
+    (store.attendance || []).forEach(a => {
+      if (!a || !a.student_id || !a.class_id || !a.session_date) return;
+      const cleanDate = String(a.session_date).split('T')[0];
+      attendanceMap.set(`${a.student_id}__${a.class_id}__${cleanDate}`, {
+        id: a.id,
+        session_id: a.session_id || null,
+        class_id: a.class_id,
+        student_id: a.student_id,
+        session_date: cleanDate,
+        status: a.status,
+        note: a.note || null,
+        proof_file_name: a.proof_file_name || null,
+        proof_url: a.proof_url || null,
+        proof_base64: null, // Không lưu base64 nặng lên database để tối ưu dung lượng
+        uploaded_at: a.uploaded_at || null,
+        uploaded_by: a.uploaded_by || null,
+      });
+    });
+    const attendanceRows = Array.from(attendanceMap.values());
     if (attendanceRows.length > 0) {
-      const { error } = await client.from('attendance_records').upsert(attendanceRows, { onConflict: 'id' });
+      const { error } = await client
+        .from('attendance_records')
+        .upsert(attendanceRows, { onConflict: 'student_id,class_id,session_date' });
       if (error) console.warn('Supabase sync attendance error:', error);
       else totalSynced += attendanceRows.length;
     }
@@ -323,7 +331,9 @@ export async function pushAttendanceRecordAsync(record: AttendanceRecord, store:
       uploaded_at: record.uploaded_at || null,
       uploaded_by: record.uploaded_by || null,
     };
-    const { error } = await client.from('attendance_records').upsert([row], { onConflict: 'id' });
+    const { error } = await client
+      .from('attendance_records')
+      .upsert([row], { onConflict: 'student_id,class_id,session_date' });
     if (error) {
       console.warn('Lỗi đồng bộ Supabase ngầm (Điểm danh):', error.message);
     }

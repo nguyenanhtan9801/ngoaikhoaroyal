@@ -452,7 +452,7 @@ export interface Enrollment {
   id: string;
   student_id: string;
   class_id: string;
-  registered_sessions: number;
+  registered_sessions: number | null;
   joined_date: string;
   start_date?: string | null;
   dropped_date?: string | null;

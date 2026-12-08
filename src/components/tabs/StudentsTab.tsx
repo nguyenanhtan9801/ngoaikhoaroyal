@@ -582,7 +582,13 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
             id: raw.id || existing?.id || `enr_${sid}_${raw.class_id}`,
             student_id: sid,
             class_id: raw.class_id,
-            registered_sessions: Number(raw.registered_sessions || raw.actual_sessions || raw.total_sessions || existing?.registered_sessions || 24),
+            registered_sessions:
+              raw.registered_sessions !== null &&
+              raw.registered_sessions !== undefined &&
+              raw.registered_sessions !== '' &&
+              Number.isFinite(Number(raw.registered_sessions))
+                ? Number(raw.registered_sessions)
+                : existing?.registered_sessions ?? null,
             joined_date: normalizedJoinedDate,
             start_date: raw.start_date ? String(raw.start_date).split('T')[0] : existing?.start_date,
             dropped_date: (raw.dropped_date || raw.left_date || raw.withdrawn_date) ? String(raw.dropped_date || raw.left_date || raw.withdrawn_date).split('T')[0] : existing?.dropped_date,
@@ -749,7 +755,13 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           id: raw.id || existing?.id || `enr_${student.id}_${raw.class_id}`,
           student_id: student.id,
           class_id: raw.class_id,
-          registered_sessions: Number(raw.registered_sessions || raw.actual_sessions || existing?.registered_sessions || 24),
+          registered_sessions:
+            raw.registered_sessions !== null &&
+            raw.registered_sessions !== undefined &&
+            raw.registered_sessions !== '' &&
+            Number.isFinite(Number(raw.registered_sessions))
+              ? Number(raw.registered_sessions)
+              : existing?.registered_sessions ?? null,
           joined_date: normalizedJoinedDate,
           start_date: raw.start_date ? String(raw.start_date).split('T')[0] : existing?.start_date,
           dropped_date: (raw.dropped_date || raw.left_date || raw.withdrawn_date) ? String(raw.dropped_date || raw.left_date || raw.withdrawn_date).split('T')[0] : existing?.dropped_date,
@@ -2286,7 +2298,7 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                                   ? (c as any).schedule_days
                                   : formatDaysListLabel(studentDays);
                               const isPartial = enr.is_partial_schedule || studentDays.length < clsDays.length;
-                              const regSess = enr.registered_sessions || c.total_sessions || 24;
+                              const regSess = enr.registered_sessions ?? '—';
                               const attendedCount = store.attendance.filter(
                                 a => (String(a.student_id) === String(student.id) || String(a.student_id) === String(student.code)) &&
                                      a.class_id === c.id &&
@@ -2650,7 +2662,7 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                               ? (c as any).schedule_days
                               : formatDaysListLabel(studentDays);
                           const isPartial = enr.is_partial_schedule || studentDays.length < clsDays.length;
-                          const regSess = enr.registered_sessions || c.total_sessions || 24;
+                          const regSess = enr.registered_sessions ?? '—';
                           const attendedCount = store.attendance.filter(
                             a => (String(a.student_id) === String(student.id) || String(a.student_id) === String(student.code)) &&
                                  a.class_id === c.id &&

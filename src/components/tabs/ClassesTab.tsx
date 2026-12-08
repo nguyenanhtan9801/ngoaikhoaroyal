@@ -263,7 +263,13 @@ export const ClassesTab: React.FC<ClassesTabProps> = ({
                   ended_on: r.ended_on ? String(r.ended_on).split('T')[0] : existing?.ended_on ?? null,
                   end_reason: r.end_reason ?? existing?.end_reason ?? null,
                   enrolled_days_of_week: Array.isArray(r.enrolled_days_of_week) ? r.enrolled_days_of_week : existing?.enrolled_days_of_week,
-                  registered_sessions: Number(r.registered_sessions ?? existing?.registered_sessions ?? 0),
+                  registered_sessions:
+                    r.registered_sessions !== null &&
+                    r.registered_sessions !== undefined &&
+                    r.registered_sessions !== '' &&
+                    Number.isFinite(Number(r.registered_sessions))
+                      ? Number(r.registered_sessions)
+                      : existing?.registered_sessions ?? null,
                   status: isTrial ? 'trial' : (r.status || existing?.status || 'active'),
                   is_trial: r.is_trial !== undefined ? Boolean(r.is_trial) : existing?.is_trial,
                   promoted_from_enrollment_id: r.promoted_from_enrollment_id ?? existing?.promoted_from_enrollment_id,

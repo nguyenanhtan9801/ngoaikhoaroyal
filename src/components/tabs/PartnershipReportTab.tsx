@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   FileSpreadsheet,
   Download,
@@ -14,6 +14,7 @@ import {
   Sparkles,
   Search,
   Percent,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   AppStore,
@@ -41,7 +42,16 @@ interface EditableSpreadsheetRow extends PartnershipReportItem {
   rowId: string;
 }
 
-const EXCEL_COL_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
+interface RemoteReportTables {
+  loaded: boolean;
+  students: any[];
+  enrollments: any[];
+  classes: any[];
+  attendance: any[];
+  invoices: any[];
+}
+
+const EXCEL_COL_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
 
 // Hàm lấy mã học sinh chính khóa chuẩn xác cho cột MSHS (ưu tiên mã chính khóa của trường)
 const getOfficialStudentCode = (student: any): string => {
@@ -57,8 +67,41 @@ const getOfficialStudentCode = (student: any): string => {
   if (String(officialCode).trim() !== '') {
     return String(officialCode).trim();
   }
-  // Chỉ fallback về mã hệ thống ngoại khóa (code / id dạng RY-...) nếu HS ngoài trường hoặc chưa có mã chính khóa
   return String(student.code || student.id || '').trim();
+};
+
+const parseNullableNumber = (value: unknown): number | null => {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+};
+
+const normalizeSessionDate = (value: unknown): string => {
+  if (!value) return '';
+  return String(value).split('T')[0].trim();
+};
+
+const fetchAllRowsReadOnly = async (client: any, table: string): Promise<any[] | null> => {
+  try {
+    const pageSize = 1000;
+    let from = 0;
+    const allRows: any[] = [];
+    while (true) {
+      const { data, error } = await client
+        .from(table)
+        .select('*')
+        .range(from, from + pageSize - 1);
+      if (error || !Array.isArray(data)) {
+        return from === 0 ? null : allRows;
+      }
+      allRows.push(...data);
+      if (data.length < pageSize) break;
+      from += pageSize;
+    }
+    return allRows;
+  } catch {
+    return null;
+  }
 };
 
 export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
@@ -72,11 +115,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   );
   const [termFilter, setTermFilter] = useState<string>(() => {
     if (selectedTermId && selectedTermId !== 'all') return selectedTermId;
-    return (
-      getCurrentTerm(store.terms)?.id ||
-      store.terms[0]?.id ||
-      ''
-    );
+    return getCurrentTerm(store.terms)?.id || store.terms[0]?.id || '';
   });
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [classFilter, setClassFilter] = useState<string>('all');
@@ -88,7 +127,6 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   const [ratioBPercent, setRatioBPercent] = useState<number>(50);
   const [partyALabel, setPartyALabel] = useState<string>('BÊN A');
   const [partyBLabel, setPartyBLabel] = useState<string>('BÊN B');
-  const [standardSessionsCount, setStandardSessionsCount] = useState<number>(16);
 
   // Tiêu đề nhóm lịch học có thể chỉnh sửa trực tiếp trên bảng tính
   const [customScheduleGroupText, setCustomScheduleGroupText] = useState<string>('');
@@ -99,42 +137,114 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     rowIndex?: number;
   } | null>(null);
 
-  // Cache hồ sơ học sinh mới nhất từ Supabase (đảm bảo luôn có regular_student_code / student_id_official)
-  const [remoteStudentsById, setRemoteStudentsById] = useState<Record<string, any>>({});
+  // Dữ liệu đọc trực tiếp (chỉ đọc) từ Supabase để đảm bảo khớp chuẩn enrollments, extracurricular_classes, attendance_records, tuition_invoices
+  const [remoteTables, setRemoteTables] = useState<RemoteReportTables>({
+    loaded: false,
+    students: [],
+    enrollments: [],
+    classes: [],
+    attendance: [],
+    invoices: [],
+  });
   const [isSyncingSource, setIsSyncingSource] = useState<boolean>(false);
 
-  const fetchLatestStudentsFromSupabase = React.useCallback(async (): Promise<Record<string, any> | null> => {
+  const fetchReportDataFromSupabase = useCallback(async (): Promise<boolean> => {
     const client = getSupabaseClient() || supabase;
-    if (!client) return null;
+    if (!client) return false;
     try {
-      const { data, error } = await client
-        .from('students')
-        .select('*')
-        .range(0, 4999);
-      if (error || !Array.isArray(data)) return null;
-      const map: Record<string, any> = {};
-      data.forEach((row: any) => {
-        if (!row) return;
-        const sid = String(row.id || '');
-        const scode = String(row.code || '');
-        if (sid) map[sid] = row;
-        if (scode && !map[scode]) map[scode] = row;
+      const [students, enrollments, classes, attendance, invoices] = await Promise.all([
+        fetchAllRowsReadOnly(client, 'students'),
+        fetchAllRowsReadOnly(client, 'enrollments'),
+        fetchAllRowsReadOnly(client, 'extracurricular_classes'),
+        fetchAllRowsReadOnly(client, 'attendance_records'),
+        fetchAllRowsReadOnly(client, 'tuition_invoices'),
+      ]);
+
+      setRemoteTables({
+        loaded: Boolean(students || enrollments || classes || attendance || invoices),
+        students: students ?? [],
+        enrollments: enrollments ?? [],
+        classes: classes ?? [],
+        attendance: attendance ?? [],
+        invoices: invoices ?? [],
       });
-      setRemoteStudentsById(map);
-      return map;
+      return true;
     } catch {
-      return null;
+      return false;
     }
   }, []);
 
   useEffect(() => {
-    void fetchLatestStudentsFromSupabase();
-  }, [fetchLatestStudentsFromSupabase]);
+    void fetchReportDataFromSupabase();
+  }, [fetchReportDataFromSupabase]);
 
   // Khi đổi môn học thì reset lọc lớp về 'all'
   useEffect(() => {
     setClassFilter('all');
   }, [subjectFilter, campusFilter, termFilter]);
+
+  const effectiveClasses = useMemo(() => {
+    if (remoteTables.loaded && remoteTables.classes.length > 0) {
+      const storeClassById = new Map((store.classes || []).map(c => [String(c.id), c]));
+      return remoteTables.classes.map((rc: any) => {
+        const local = storeClassById.get(String(rc.id));
+        return {
+          ...(local || {}),
+          ...rc,
+          price_per_session:
+            rc.price_per_session !== null && rc.price_per_session !== undefined
+              ? Number(rc.price_per_session)
+              : Number(local?.price_per_session ?? 0),
+        };
+      });
+    }
+    return store.classes || [];
+  }, [remoteTables.loaded, remoteTables.classes, store.classes]);
+
+  const effectiveStudents = useMemo(() => {
+    if (remoteTables.loaded && remoteTables.students.length > 0) {
+      const storeStudentById = new Map((store.students || []).map(s => [String(s.id), s]));
+      return remoteTables.students.map((rs: any) => {
+        const local = storeStudentById.get(String(rs.id));
+        return {
+          ...(local || {}),
+          ...rs,
+          regular_student_code:
+            rs.regular_student_code ||
+            rs.student_id_official ||
+            local?.regular_student_code ||
+            (local as any)?.student_id_official,
+          student_id_official:
+            rs.student_id_official ||
+            rs.regular_student_code ||
+            (local as any)?.student_id_official ||
+            local?.regular_student_code,
+        };
+      });
+    }
+    return store.students || [];
+  }, [remoteTables.loaded, remoteTables.students, store.students]);
+
+  const effectiveEnrollments = useMemo(() => {
+    if (remoteTables.loaded && remoteTables.enrollments.length > 0) {
+      return remoteTables.enrollments;
+    }
+    return store.enrollments || [];
+  }, [remoteTables.loaded, remoteTables.enrollments, store.enrollments]);
+
+  const effectiveAttendance = useMemo(() => {
+    if (remoteTables.loaded && remoteTables.attendance.length > 0) {
+      return remoteTables.attendance;
+    }
+    return store.attendance || [];
+  }, [remoteTables.loaded, remoteTables.attendance, store.attendance]);
+
+  const effectiveInvoices = useMemo(() => {
+    if (remoteTables.loaded && remoteTables.invoices.length > 0) {
+      return remoteTables.invoices;
+    }
+    return store.invoices || [];
+  }, [remoteTables.loaded, remoteTables.invoices, store.invoices]);
 
   // Thông tin Cơ sở, Khóa học, Môn học đang chọn
   const currentCampusObj = useMemo(() => {
@@ -178,22 +288,22 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   const subjectDisplayName = useMemo(() => {
     if (currentSubjectObj) return currentSubjectObj.name;
     if (classFilter !== 'all') {
-      const cls = store.classes.find(c => c.id === classFilter);
+      const cls = effectiveClasses.find(c => c.id === classFilter);
       const sub = store.subjects.find(s => s.id === cls?.subject_id);
       if (sub) return sub.name;
     }
     return 'TẤT CẢ CÁC MÔN NGOẠI KHÓA';
-  }, [currentSubjectObj, classFilter, store.classes, store.subjects]);
+  }, [currentSubjectObj, classFilter, effectiveClasses, store.subjects]);
 
   // Danh sách các lớp thuộc bộ lọc
   const matchingClasses = useMemo(() => {
-    return (store.classes || []).filter(cls => {
+    return effectiveClasses.filter(cls => {
       const matchCampus = campusFilter === 'all' || cls.campus_id === campusFilter;
       const matchTerm = !termFilter || termFilter === 'all' || cls.term_id === termFilter;
       const matchSubject = subjectFilter === 'all' || cls.subject_id === subjectFilter;
       return matchCampus && matchTerm && matchSubject;
     });
-  }, [store.classes, campusFilter, termFilter, subjectFilter]);
+  }, [effectiveClasses, campusFilter, termFilter, subjectFilter]);
 
   // Tự động gợi ý dòng "LỚP THỨ 2 - THỨ 4" dựa trên lớp đang chọn
   const defaultScheduleGroupText = useMemo(() => {
@@ -211,9 +321,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
       return `LỚP ${cls.name.toUpperCase()}`;
     }
     if (targetClasses.length > 1) {
-      const allDays = Array.from(
-        new Set(targetClasses.flatMap(c => getClassDaysOfWeek(c)))
-      );
+      const allDays = Array.from(new Set(targetClasses.flatMap(c => getClassDaysOfWeek(c))));
       if (allDays.length > 0) {
         return `NHÓM LỚP (${formatDaysListLabel(allDays).toUpperCase()})`;
       }
@@ -225,100 +333,126 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     setCustomScheduleGroupText(defaultScheduleGroupText);
   }, [defaultScheduleGroupText]);
 
-  // 2. Hàm sinh dữ liệu gốc từ Store (Enrollments + Students + Classes + Invoices)
+  // 2. Hàm sinh dữ liệu gốc chuẩn xác theo từng cặp (student_id, class_id)
   const buildSourceRows = useMemo((): EditableSpreadsheetRow[] => {
     const targetClassIds = new Set(
       (classFilter !== 'all'
         ? matchingClasses.filter(c => c.id === classFilter)
         : matchingClasses
-      ).map(c => c.id)
+      ).map(c => String(c.id))
     );
 
-    const classMap = new Map(store.classes.map(c => [c.id, c]));
-    const studentMap = new Map(store.students.map(s => [s.id, s]));
-    const subjectMap = new Map(store.subjects.map(s => [s.id, s]));
+    const classMap = new Map(effectiveClasses.map(c => [String(c.id), c]));
+    const studentMap = new Map(effectiveStudents.map(s => [String(s.id), s]));
+    const subjectMap = new Map(store.subjects.map(s => [String(s.id), s]));
 
-    // Lấy danh sách enrollments thuộc các lớp được lọc (chỉ lấy active / completed)
-    const relevantEnrollments = (store.enrollments || []).filter(enr => {
-      if (!targetClassIds.has(enr.class_id)) return false;
-      return enr.status === 'active' || enr.status === 'completed' || !enr.status;
+    // Đếm DISTINCT session_date có status = 'present' theo từng cặp (student_id, class_id)
+    const attendedDatesMap = new Map<string, Set<string>>();
+    effectiveAttendance.forEach((att: any) => {
+      if (att.status !== 'present') return;
+      const cid = String(att.class_id || '');
+      const sid = String(att.student_id || '');
+      if (!cid || !sid || !targetClassIds.has(cid)) return;
+      const dateStr = normalizeSessionDate(att.session_date);
+      if (!dateStr) return;
+      const key = `${sid}__${cid}`;
+      let set = attendedDatesMap.get(key);
+      if (!set) {
+        set = new Set<string>();
+        attendedDatesMap.set(key, set);
+      }
+      set.add(dateStr);
+    });
+
+    // Gom nhóm tuition_invoices theo cặp (student_id, class_id) (bỏ qua hóa đơn đã hủy)
+    const invoicesByPairMap = new Map<string, any[]>();
+    effectiveInvoices.forEach((inv: any) => {
+      if (inv.payment_status === 'cancelled') return;
+      const sid = String(inv.student_id || '');
+      const cid = String(inv.class_id || '');
+      if (!sid || !cid || !targetClassIds.has(cid)) return;
+      const key = `${sid}__${cid}`;
+      const list = invoicesByPairMap.get(key);
+      if (list) list.push(inv);
+      else invoicesByPairMap.set(key, [inv]);
+    });
+
+    // Lọc enrollments thuộc các lớp được lọc: loại bỏ status = 'dropped' và giữ nguyên rule active/completed
+    // Nếu có trùng lặp theo (student_id, class_id), ưu tiên giữ bản ghi active hơn completed, không phân biệt ENR- hay enr_
+    const enrollmentByPair = new Map<string, any>();
+    effectiveEnrollments.forEach((enr: any) => {
+      const cid = String(enr.class_id || '');
+      const sid = String(enr.student_id || '');
+      if (!cid || !sid || !targetClassIds.has(cid)) return;
+      if (enr.status === 'dropped') return;
+      if (enr.status !== 'active' && enr.status !== 'completed' && enr.status) return;
+
+      const pairKey = `${sid}__${cid}`;
+      const existing = enrollmentByPair.get(pairKey);
+      if (!existing) {
+        enrollmentByPair.set(pairKey, enr);
+      } else if (existing.status !== 'active' && enr.status === 'active') {
+        enrollmentByPair.set(pairKey, enr);
+      }
     });
 
     const resultRows: EditableSpreadsheetRow[] = [];
 
-    relevantEnrollments.forEach((enr, index) => {
-      const cls = classMap.get(enr.class_id);
-      const baseStudent = studentMap.get(enr.student_id);
-      const remoteStudent =
-        remoteStudentsById[String(enr.student_id)] ||
-        (baseStudent?.code ? remoteStudentsById[String(baseStudent.code)] : undefined);
-      const student = baseStudent
-        ? {
-            ...baseStudent,
-            ...(remoteStudent || {}),
-            regular_student_code:
-              remoteStudent?.regular_student_code ||
-              baseStudent.regular_student_code ||
-              remoteStudent?.student_id_official ||
-              (baseStudent as any).student_id_official,
-            student_id_official:
-              remoteStudent?.student_id_official ||
-              (baseStudent as any).student_id_official ||
-              remoteStudent?.regular_student_code ||
-              baseStudent.regular_student_code,
-          }
-        : remoteStudent;
+    Array.from(enrollmentByPair.values()).forEach((enr, index) => {
+      const cls = classMap.get(String(enr.class_id));
+      const student = studentMap.get(String(enr.student_id));
       if (!cls || !student) return;
 
-      const subject = subjectMap.get(cls.subject_id);
+      const subject = subjectMap.get(String(cls.subject_id));
       const subjectName = subject?.name || cls.name;
+      const pairKey = `${String(student.id)}__${String(cls.id)}`;
 
-      // Tìm hóa đơn khớp với học sinh và lớp này
-      const invoice = (store.invoices || []).find(
-        inv =>
-          inv.student_id === student.id &&
-          inv.class_id === cls.id &&
-          inv.payment_status !== 'cancelled'
+      // Quy tắc 1 & 2: Số buổi học = enrollments.registered_sessions của đúng cặp (student_id, class_id). Nếu null -> giữ null, KHÔNG gán mặc định.
+      const sessions = parseNullableNumber(enr.registered_sessions);
+      const missingRegisteredSessions = sessions === null;
+
+      // Quy tắc 3: HP theo số buổi = registered_sessions × extracurricular_classes.price_per_session. Không dùng enrollments.total_tuition.
+      const ratePerSession = Number(cls.price_per_session ?? 0) || 0;
+      const tuitionBySessions =
+        sessions !== null ? Math.round(sessions * ratePerSession) : null;
+
+      // Quy tắc 4: Đã học = COUNT(DISTINCT session_date) trong attendance_records với status = 'present' theo (student_id, class_id)
+      const attendedSessions = attendedDatesMap.get(pairKey)?.size ?? 0;
+
+      // Quy tắc 5: Công nợ nhóm tuition_invoices theo (student_id, class_id)
+      const pairInvoices = invoicesByPairMap.get(pairKey) || [];
+      const invoiceCount = pairInvoices.length;
+      const hasMultipleInvoices = invoiceCount > 1;
+      const paidAmount = pairInvoices.reduce(
+        (sum, inv) => sum + (Number(inv.paid_amount) || 0),
+        0
       );
-
-      const totalClassSessions = Number(cls.total_sessions) || standardSessionsCount || 16;
-      const sessions =
-        Number(enr.registered_sessions) ||
-        Number(invoice?.registered_sessions) ||
-        totalClassSessions;
-
-      const ratePerSession =
-        Number(cls.price_per_session) > 0
-          ? Number(cls.price_per_session)
-          : Number(cls.full_course_fee) > 0
-          ? Math.round(Number(cls.full_course_fee) / Math.max(1, totalClassSessions))
-          : 150000;
-
-      const standardCourseFee =
-        Number(cls.full_course_fee) > 0
-          ? Number(cls.full_course_fee)
-          : ratePerSession * (standardSessionsCount || 16);
-
-      // Học phí thực đóng theo số buổi học: ưu tiên hóa đơn thực đóng / phải thu hoặc tính = sessions * ratePerSession
-      const actualPaidAmount =
-        invoice && Number(invoice.paid_amount) > 0
-          ? Number(invoice.paid_amount)
-          : invoice && Number(invoice.net_payable) > 0
-          ? Number(invoice.net_payable)
-          : sessions * ratePerSession;
+      const remainingDebt =
+        tuitionBySessions !== null ? Math.max(0, tuitionBySessions - paidAmount) : null;
 
       const noteParts: string[] = [];
-      if (invoice?.payment_status === 'paid') {
+      if (hasMultipleInvoices) {
+        noteParts.push(`Nhiều hóa đơn (${invoiceCount}) - cần kiểm tra`);
+      } else if (missingRegisteredSessions) {
+        noteParts.push('Thiếu số buổi đăng ký - cần kiểm tra');
+      } else if (remainingDebt === 0) {
         noteParts.push('Đã thu đủ');
-      } else if (invoice?.payment_status === 'partial') {
-        noteParts.push(`Đã đóng 1 phần (${formatVND(invoice.paid_amount)})`);
-      } else if (invoice?.payment_status === 'unpaid') {
-        noteParts.push('Chưa đóng HP');
+      } else if (remainingDebt !== null && paidAmount > 0) {
+        noteParts.push(`Đóng 1 phần (còn nợ ${formatVND(remainingDebt)})`);
+      } else if (remainingDebt !== null) {
+        noteParts.push(`Chưa đóng HP (còn nợ ${formatVND(remainingDebt)})`);
       }
-      if (invoice && Number(invoice.credit_deducted) > 0) {
-        noteParts.push(`Cấn trừ bảo lưu ${formatVND(invoice.credit_deducted)}`);
+
+      const totalCreditDeducted = pairInvoices.reduce(
+        (sum, inv) => sum + (Number(inv.credit_deducted) || 0),
+        0
+      );
+      if (totalCreditDeducted > 0) {
+        noteParts.push(`Cấn trừ bảo lưu ${formatVND(totalCreditDeducted)}`);
       }
-      const proRataNote = invoice?.prorated_note || (enr as any).pro_rata_note;
+      const proRataNote =
+        pairInvoices.find(inv => inv.prorated_note)?.prorated_note ||
+        (enr as any).pro_rata_note;
       if (proRataNote) {
         noteParts.push(String(proRataNote));
       }
@@ -333,9 +467,14 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         regularClass: student.regular_class || student.grade || '',
         subjectName,
         sessions,
-        standardCourseFee,
+        attendedSessions,
         ratePerSession,
-        actualPaidAmount,
+        tuitionBySessions,
+        paidAmount,
+        remainingDebt,
+        invoiceCount,
+        hasMultipleInvoices,
+        missingRegisteredSessions,
         note: noteParts.join(' • '),
       });
     });
@@ -349,15 +488,14 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
 
     return resultRows.map((r, i) => ({ ...r, stt: i + 1 }));
   }, [
-    store.enrollments,
-    store.classes,
-    store.students,
+    effectiveEnrollments,
+    effectiveClasses,
+    effectiveStudents,
+    effectiveAttendance,
+    effectiveInvoices,
     store.subjects,
-    store.invoices,
-    remoteStudentsById,
     matchingClasses,
     classFilter,
-    standardSessionsCount,
   ]);
 
   // 3. State lưu bảng tính có thể chỉnh sửa trực tiếp (In-App Spreadsheet State)
@@ -383,7 +521,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     );
   }, [spreadsheetRows, searchKeyword]);
 
-  // Cập nhật 1 ô trong bảng tính
+  // Cập nhật 1 ô trong bảng tính (chỉ trên state giao diện tạm trước khi xuất Excel, không ghi đè Supabase)
   const handleUpdateCell = (
     rowId: string,
     field: keyof PartnershipReportItem,
@@ -394,39 +532,68 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         if (row.rowId !== rowId) return row;
         const updated: EditableSpreadsheetRow = { ...row };
 
-        if (
-          field === 'sessions' ||
-          field === 'standardCourseFee' ||
-          field === 'ratePerSession' ||
-          field === 'actualPaidAmount'
-        ) {
+        if (field === 'sessions') {
+          const rawStr = String(rawValue).trim();
+          const parsed = rawStr === '' ? null : Number(rawStr.replace(/[^0-9.-]/g, ''));
+          const nextSessions = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+          updated.sessions = nextSessions;
+          updated.missingRegisteredSessions = nextSessions === null;
+
+          if (autoRecalcPaidOnEdit) {
+            updated.tuitionBySessions =
+              nextSessions !== null ? Math.round(nextSessions * updated.ratePerSession) : null;
+            updated.remainingDebt =
+              updated.tuitionBySessions !== null
+                ? Math.max(0, updated.tuitionBySessions - updated.paidAmount)
+                : null;
+          }
+        } else if (field === 'ratePerSession') {
           const numVal =
             typeof rawValue === 'number'
               ? rawValue
               : Number(String(rawValue).replace(/[^0-9.-]/g, '')) || 0;
-          (updated as any)[field] = numVal;
-
-          // Tự động tính lại Học phí thực đóng nếu kế toán sửa Số buổi hoặc Học phí/buổi
-          if (autoRecalcPaidOnEdit && (field === 'sessions' || field === 'ratePerSession')) {
-            const nextSessions = field === 'sessions' ? numVal : updated.sessions;
-            const nextRate = field === 'ratePerSession' ? numVal : updated.ratePerSession;
-            updated.actualPaidAmount = Math.round(nextSessions * nextRate);
+          updated.ratePerSession = numVal;
+          if (autoRecalcPaidOnEdit && updated.sessions !== null) {
+            updated.tuitionBySessions = Math.round(updated.sessions * numVal);
+            updated.remainingDebt = Math.max(0, updated.tuitionBySessions - updated.paidAmount);
           }
-          // Nếu sửa Học phí 16 buổi và muốn tự cập nhật đơn giá buổi
-          if (autoRecalcPaidOnEdit && field === 'standardCourseFee' && standardSessionsCount > 0) {
-            const nextRate = Math.round(numVal / standardSessionsCount);
-            updated.ratePerSession = nextRate;
-            updated.actualPaidAmount = Math.round(updated.sessions * nextRate);
-          }
+        } else if (field === 'tuitionBySessions') {
+          const rawStr = String(rawValue).trim();
+          const parsed = rawStr === '' ? null : Number(rawStr.replace(/[^0-9.-]/g, ''));
+          const nextTuition = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+          updated.tuitionBySessions = nextTuition;
+          updated.remainingDebt =
+            nextTuition !== null ? Math.max(0, nextTuition - updated.paidAmount) : null;
+        } else if (field === 'paidAmount') {
+          const numVal =
+            typeof rawValue === 'number'
+              ? rawValue
+              : Number(String(rawValue).replace(/[^0-9.-]/g, '')) || 0;
+          updated.paidAmount = numVal;
+          updated.remainingDebt =
+            updated.tuitionBySessions !== null
+              ? Math.max(0, updated.tuitionBySessions - numVal)
+              : null;
+        } else if (field === 'remainingDebt') {
+          const rawStr = String(rawValue).trim();
+          const parsed = rawStr === '' ? null : Number(rawStr.replace(/[^0-9.-]/g, ''));
+          updated.remainingDebt = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+        } else if (field === 'attendedSessions') {
+          const numVal =
+            typeof rawValue === 'number'
+              ? rawValue
+              : Number(String(rawValue).replace(/[^0-9.-]/g, '')) || 0;
+          updated.attendedSessions = Math.max(0, numVal);
         } else {
           (updated as any)[field] = String(rawValue);
         }
 
         // Cập nhật thanh công thức (Formula Bar)
         if (selectedCellInfo && selectedCellInfo.rowIndex === idx) {
+          const cellVal = (updated as any)[field];
           setSelectedCellInfo({
             ...selectedCellInfo,
-            value: (updated as any)[field],
+            value: cellVal === null || cellVal === undefined ? '—' : cellVal,
           });
         }
 
@@ -438,11 +605,8 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   // Thêm dòng học sinh mới vào bảng tính
   const handleAddEmptyRow = () => {
     const defaultSubject =
-      currentSubjectObj?.name ||
-      (spreadsheetRows[0]?.subjectName ?? 'Ngoại khóa');
-    const defaultRate = spreadsheetRows[0]?.ratePerSession ?? 150000;
-    const defaultStandardFee =
-      spreadsheetRows[0]?.standardCourseFee ?? defaultRate * standardSessionsCount;
+      currentSubjectObj?.name || (spreadsheetRows[0]?.subjectName ?? 'Ngoại khóa');
+    const defaultRate = spreadsheetRows[0]?.ratePerSession ?? 0;
 
     const newRow: EditableSpreadsheetRow = {
       rowId: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -451,11 +615,16 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
       studentName: 'Học sinh mới',
       regularClass: '1A1',
       subjectName: defaultSubject,
-      sessions: standardSessionsCount,
-      standardCourseFee: defaultStandardFee,
+      sessions: null,
+      attendedSessions: 0,
       ratePerSession: defaultRate,
-      actualPaidAmount: standardSessionsCount * defaultRate,
-      note: '',
+      tuitionBySessions: null,
+      paidAmount: 0,
+      remainingDebt: null,
+      invoiceCount: 0,
+      hasMultipleInvoices: false,
+      missingRegisteredSessions: true,
+      note: 'Thiếu số buổi đăng ký - cần kiểm tra',
     };
 
     setSpreadsheetRows(prev => [...prev, newRow].map((r, i) => ({ ...r, stt: i + 1 })));
@@ -478,12 +647,11 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     }
   };
 
-  // Khôi phục dữ liệu gốc từ Store & đồng bộ lại mã học sinh chính khóa mới nhất từ Supabase
+  // Khôi phục dữ liệu gốc (chỉ đọc từ Supabase)
   const handleResetSpreadsheet = async () => {
     setIsSyncingSource(true);
     try {
-      await fetchLatestStudentsFromSupabase();
-      setSpreadsheetRows(buildSourceRows);
+      await fetchReportDataFromSupabase();
       setSelectedRowId(null);
       showToast('Đã đồng bộ lại dữ liệu gốc từ Hệ thống.', 'success');
     } finally {
@@ -494,23 +662,40 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   // Tính tổng cộng cuối bảng
   const summaryTotals = useMemo(() => {
     const totalSessions = spreadsheetRows.reduce((acc, r) => acc + (Number(r.sessions) || 0), 0);
-    const totalStandardFee = spreadsheetRows.reduce(
-      (acc, r) => acc + (Number(r.standardCourseFee) || 0),
+    const totalAttended = spreadsheetRows.reduce(
+      (acc, r) => acc + (Number(r.attendedSessions) || 0),
       0
     );
-    const totalActualPaid = spreadsheetRows.reduce(
-      (acc, r) => acc + (Number(r.actualPaidAmount) || 0),
+    const totalTuitionBySessions = spreadsheetRows.reduce(
+      (acc, r) => acc + (r.tuitionBySessions !== null ? Number(r.tuitionBySessions) || 0 : 0),
       0
     );
+    const totalPaidAmount = spreadsheetRows.reduce(
+      (acc, r) => acc + (Number(r.paidAmount) || 0),
+      0
+    );
+    const totalRemainingDebt = spreadsheetRows.reduce(
+      (acc, r) => acc + (r.remainingDebt !== null ? Number(r.remainingDebt) || 0 : 0),
+      0
+    );
+    const missingSessionsCount = spreadsheetRows.filter(
+      r => r.sessions === null || r.missingRegisteredSessions
+    ).length;
+    const multipleInvoicesCount = spreadsheetRows.filter(r => r.hasMultipleInvoices).length;
+
     const ratioA = (Number(ratioAPercent) || 0) / 100;
     const ratioB = (Number(ratioBPercent) || 0) / 100;
-    const partyAAmount = Math.round(totalActualPaid * ratioA);
-    const partyBAmount = Math.round(totalActualPaid * ratioB);
+    const partyAAmount = Math.round(totalPaidAmount * ratioA);
+    const partyBAmount = Math.round(totalPaidAmount * ratioB);
 
     return {
       totalSessions,
-      totalStandardFee,
-      totalActualPaid,
+      totalAttended,
+      totalTuitionBySessions,
+      totalPaidAmount,
+      totalRemainingDebt,
+      missingSessionsCount,
+      multipleInvoicesCount,
       ratioA,
       ratioB,
       partyAAmount,
@@ -538,15 +723,19 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         studentName: r.studentName,
         regularClass: r.regularClass,
         subjectName: r.subjectName,
-        sessions: Number(r.sessions) || 0,
-        standardCourseFee: Number(r.standardCourseFee) || 0,
+        sessions: r.sessions,
+        attendedSessions: r.attendedSessions,
         ratePerSession: Number(r.ratePerSession) || 0,
-        actualPaidAmount: Number(r.actualPaidAmount) || 0,
+        tuitionBySessions: r.tuitionBySessions,
+        paidAmount: Number(r.paidAmount) || 0,
+        remainingDebt: r.remainingDebt,
+        invoiceCount: r.invoiceCount,
+        hasMultipleInvoices: r.hasMultipleInvoices,
+        missingRegisteredSessions: r.missingRegisteredSessions,
         note: r.note || '',
       })),
       ratioA: summaryTotals.ratioA,
       ratioB: summaryTotals.ratioB,
-      standardSessionsCount,
       partyAName: partyALabel,
       partyBName: partyBLabel,
     });
@@ -566,11 +755,11 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
             <h3 className="text-base font-extrabold text-white flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-emerald-400" />
               <span>
-                Báo Cáo Đối Soát Tài Chính Môn Ngoại Khóa &amp; Bộ Chỉnh Sửa Bảng Tính Trực Tuyến
+                Báo Cáo Học Phí Theo Lớp &amp; Đối Soát Tài Chính Ngoại Khóa
               </span>
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              Trích xuất danh sách học sinh theo đúng mẫu đối soát đối tác của Royal School, cho phép chỉnh sửa trực tiếp từng ô như Excel và tải xuống file <code className="text-emerald-300">.xlsx</code>.
+              Dữ liệu chỉ đọc đối chiếu từ Supabase (enrollments, extracurricular_classes, attendance_records, tuition_invoices), cho phép chỉnh sửa bảng tính tạm và tải xuống file <code className="text-emerald-300">.xlsx</code>.
             </p>
           </div>
 
@@ -627,7 +816,9 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 ],
                 opt => opt.label
               ).map(opt => (
-                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
               ))}
             </select>
           </div>
@@ -646,7 +837,8 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
               <option value="all">Tất cả khóa học</option>
               {store.terms.map(t => (
                 <option key={t.id} value={t.id}>
-                  {t.code ? `${t.code} - ` : ''}{t.name}
+                  {t.code ? `${t.code} - ` : ''}
+                  {t.name}
                 </option>
               ))}
             </select>
@@ -713,7 +905,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                   setRatioAPercent(val);
                   setRatioBPercent(Math.round((100 - val) * 100) / 100);
                 }}
-                className="w-20 px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-500/40 text-amber-300 font-mono font-extrabold text-center focus:outline-none"
+                className="w-20 px-2.5 py-2 rounded-xl bg-slate-950 border border-amber-500/40 text-amber-300 font-extrabold text-center focus:outline-none"
               />
               <input
                 type="text"
@@ -743,7 +935,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                   setRatioBPercent(val);
                   setRatioAPercent(Math.round((100 - val) * 100) / 100);
                 }}
-                className="w-20 px-2.5 py-2 rounded-xl bg-slate-950 border border-cyan-500/40 text-cyan-300 font-mono font-extrabold text-center focus:outline-none"
+                className="w-20 px-2.5 py-2 rounded-xl bg-slate-950 border border-cyan-500/40 text-cyan-300 font-extrabold text-center focus:outline-none"
               />
               <input
                 type="text"
@@ -756,7 +948,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
           </div>
         </div>
 
-        {/* Dòng cấu hình phụ: Số buổi khóa chuẩn, Tự động tính thành tiền, Tìm kiếm nhanh */}
+        {/* Dòng cấu hình phụ: Tự động tính thành tiền, cảnh báo kiểm tra & Tìm kiếm nhanh */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80 text-xs">
           <div className="flex flex-wrap items-center gap-4">
             <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
@@ -767,22 +959,26 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 className="rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-0"
               />
               <span>
-                Tự động tính <strong>Học phí thực đóng = Số buổi × Học phí/buổi</strong> khi sửa ô
+                Tự động tính <strong>HP theo số buổi = Số buổi × Học phí/buổi</strong> và{' '}
+                <strong>Còn nợ</strong> khi sửa ô
               </span>
             </label>
 
-            <div className="flex items-center gap-2 text-slate-400">
-              <span>Khóa chuẩn:</span>
-              <input
-                type="number"
-                min={1}
-                max={60}
-                value={standardSessionsCount}
-                onChange={e => setStandardSessionsCount(Math.max(1, Number(e.target.value) || 16))}
-                className="w-16 px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono font-bold text-center"
-              />
-              <span>buổi</span>
-            </div>
+            {(summaryTotals.missingSessionsCount > 0 || summaryTotals.multipleInvoicesCount > 0) && (
+              <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  Cần kiểm tra:
+                  {summaryTotals.missingSessionsCount > 0 &&
+                    ` ${summaryTotals.missingSessionsCount} thiếu số buổi`}
+                  {summaryTotals.missingSessionsCount > 0 &&
+                    summaryTotals.multipleInvoicesCount > 0 &&
+                    ' • '}
+                  {summaryTotals.multipleInvoicesCount > 0 &&
+                    ` ${summaryTotals.multipleInvoicesCount} nhiều hóa đơn`}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="relative">
@@ -803,25 +999,35 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-bold text-slate-400 uppercase">Tổng Số Lượt Học Sinh</div>
-            <div className="text-xl font-extrabold text-white font-mono mt-1">
-              {spreadsheetRows.length} <span className="text-xs font-normal text-slate-400">học sinh</span>
+            <div className="text-xl font-extrabold text-white mt-1">
+              {spreadsheetRows.length}{' '}
+              <span className="text-xs font-normal text-slate-400">học sinh</span>
             </div>
-          </div>
-          <div className="text-right text-[11px] text-slate-400 font-mono">
-            Tổng buổi: <strong className="text-cyan-300">{summaryTotals.totalSessions}</strong>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              Đã học: <strong className="text-sky-300">{summaryTotals.totalAttended}</strong> /{' '}
+              <strong className="text-cyan-300">{summaryTotals.totalSessions}</strong> buổi
+            </div>
           </div>
         </div>
 
         <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-emerald-500/30 flex items-center justify-between">
           <div>
             <div className="text-[11px] font-bold text-emerald-400 uppercase">
-              Tổng Học Phí Thực Đóng
+              HP Theo Số Buổi / Đã Thu
             </div>
-            <div className="text-xl font-extrabold text-emerald-400 font-mono mt-1">
-              {formatVND(summaryTotals.totalActualPaid)}
+            <div className="text-xl font-extrabold text-emerald-400 mt-1">
+              {formatVND(summaryTotals.totalPaidAmount)}
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              HP đúng: <strong className="text-slate-200">{formatVND(summaryTotals.totalTuitionBySessions)}</strong>
+              {' • '}
+              Còn nợ:{' '}
+              <strong className={summaryTotals.totalRemainingDebt > 0 ? 'text-rose-400' : 'text-emerald-300'}>
+                {formatVND(summaryTotals.totalRemainingDebt)}
+              </strong>
             </div>
           </div>
-          <CheckCircle2 className="w-6 h-6 text-emerald-400/50" />
+          <CheckCircle2 className="w-6 h-6 text-emerald-400/50 shrink-0" />
         </div>
 
         <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-amber-500/30 flex items-center justify-between">
@@ -829,11 +1035,11 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
             <div className="text-[11px] font-bold text-amber-400 uppercase">
               Số Tiền {partyALabel} Hưởng ({ratioAPercent}%)
             </div>
-            <div className="text-xl font-extrabold text-amber-300 font-mono mt-1">
+            <div className="text-xl font-extrabold text-amber-300 mt-1">
               {formatVND(summaryTotals.partyAAmount)}
             </div>
           </div>
-          <Calculator className="w-6 h-6 text-amber-400/50" />
+          <Calculator className="w-6 h-6 text-amber-400/50 shrink-0" />
         </div>
 
         <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-cyan-500/30 flex items-center justify-between">
@@ -841,11 +1047,11 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
             <div className="text-[11px] font-bold text-cyan-400 uppercase">
               Số Tiền {partyBLabel} Hưởng ({ratioBPercent}%)
             </div>
-            <div className="text-xl font-extrabold text-cyan-300 font-mono mt-1">
+            <div className="text-xl font-extrabold text-cyan-300 mt-1">
               {formatVND(summaryTotals.partyBAmount)}
             </div>
           </div>
-          <Sparkles className="w-6 h-6 text-cyan-400/50" />
+          <Sparkles className="w-6 h-6 text-cyan-400/50 shrink-0" />
         </div>
       </div>
 
@@ -854,14 +1060,14 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         {/* Excel Formula Bar (Thanh công thức fx) */}
         <div className="bg-slate-950 border-b border-slate-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 flex-1 min-w-[260px]">
-            <span className="px-2.5 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-mono font-extrabold text-[11px] min-w-[48px] text-center">
+            <span className="px-2.5 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-extrabold text-[11px] min-w-[48px] text-center">
               {selectedCellInfo?.coord || 'A1'}
             </span>
-            <span className="font-mono italic font-bold text-slate-400 px-1">fx</span>
-            <div className="flex-1 px-3 py-1 rounded bg-slate-900 border border-slate-800 text-slate-200 font-mono text-xs truncate">
+            <span className="italic font-bold text-slate-400 px-1">fx</span>
+            <div className="flex-1 px-3 py-1 rounded bg-slate-900 border border-slate-800 text-slate-200 text-xs truncate">
               {selectedCellInfo
                 ? `${selectedCellInfo.label}: ${selectedCellInfo.value}`
-                : 'Chọn bất kỳ ô nào trên bảng tính bên dưới để chỉnh sửa trực tiếp trước khi xuất Excel (.xlsx)'}
+                : 'Chọn bất kỳ ô nào trên bảng tính bên dưới để xem hoặc chỉnh sửa tạm trước khi xuất Excel (.xlsx)'}
             </div>
           </div>
 
@@ -876,7 +1082,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 <span>Xóa dòng đang chọn</span>
               </button>
             )}
-            <span className="text-[11px] text-slate-400 font-mono">
+            <span className="text-[11px] text-slate-400">
               Sheet: <strong className="text-emerald-400">Đối Soát Quyết Toán</strong>
             </span>
           </div>
@@ -885,9 +1091,9 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         {/* Spreadsheet Grid Container */}
         <div className="overflow-x-auto bg-[#0f172a]">
           <table className="w-full border-collapse text-xs select-text">
-            {/* Hàng tiêu đề cột chữ cái Excel: A, B, C, D, E, F, G, H, I, J */}
+            {/* Hàng tiêu đề cột chữ cái Excel: A .. L */}
             <thead>
-              <tr className="bg-slate-950 text-slate-400 font-mono text-[11px] border-b border-slate-800">
+              <tr className="bg-slate-950 text-slate-400 text-[11px] border-b border-slate-800">
                 <th className="w-10 py-1.5 px-2 border-r border-slate-800 text-center bg-slate-950">#</th>
                 {EXCEL_COL_LETTERS.map(letter => (
                   <th
@@ -903,30 +1109,30 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
             <tbody className="divide-y divide-slate-800/80">
               {/* Dòng 1: CÔNG TY CP ĐT PT GD QUỐC TẾ HOÀNG GIA */}
               <tr className="bg-slate-900/70">
-                <td className="py-1.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                <td className="py-1.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                   1
                 </td>
-                <td colSpan={10} className="py-1.5 px-3 font-extrabold text-slate-200 tracking-wide">
+                <td colSpan={12} className="py-1.5 px-3 font-extrabold text-slate-200 tracking-wide">
                   CÔNG TY CP ĐT PT GD QUỐC TẾ HOÀNG GIA
                 </td>
               </tr>
 
               {/* Dòng 2: TRUNG TÂM QUẢN LÝ HỌC VỤ - DỊCH VỤ */}
               <tr className="bg-slate-900/70">
-                <td className="py-1.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                <td className="py-1.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                   2
                 </td>
-                <td colSpan={10} className="py-1.5 px-3 font-bold text-amber-400 tracking-wide">
+                <td colSpan={12} className="py-1.5 px-3 font-bold text-amber-400 tracking-wide">
                   TRUNG TÂM QUẢN LÝ HỌC VỤ - DỊCH VỤ
                 </td>
               </tr>
 
               {/* Dòng 3: Tên biểu mẫu báo cáo */}
               <tr className="bg-slate-900/90">
-                <td className="py-2 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                <td className="py-2 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                   3
                 </td>
-                <td colSpan={10} className="py-2 px-3 text-center">
+                <td colSpan={12} className="py-2 px-3 text-center">
                   <div className="text-sm sm:text-base font-extrabold text-white uppercase tracking-wide">
                     DANH SÁCH HỌC SINH NGOẠI KHOÁ PHỔ THÔNG MÔN {subjectDisplayName.toUpperCase()} -{' '}
                     {campusDisplayName}
@@ -936,10 +1142,10 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
 
               {/* Dòng 4: Khóa học & Thời gian */}
               <tr className="bg-slate-900/90">
-                <td className="py-1.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                <td className="py-1.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                   4
                 </td>
-                <td colSpan={10} className="py-1.5 px-3 text-center">
+                <td colSpan={12} className="py-1.5 px-3 text-center">
                   <div className="text-xs font-bold text-cyan-300 uppercase">
                     {termNameText.toUpperCase()}, TỪ {termPeriodText} - TẠI ROYAL SCHOOL (NH{' '}
                     {academicYearText})
@@ -947,12 +1153,12 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 </td>
               </tr>
 
-              {/* Dòng 5: Nhóm lịch học (Cho phép sửa trực tiếp như 1 ô Excel) */}
+              {/* Dòng 5: Nhóm lịch học */}
               <tr className="bg-slate-900">
-                <td className="py-1.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                <td className="py-1.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                   5
                 </td>
-                <td colSpan={10} className="p-0">
+                <td colSpan={12} className="p-0">
                   <input
                     type="text"
                     value={customScheduleGroupText}
@@ -970,38 +1176,44 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 </td>
               </tr>
 
-              {/* Dòng 6: Tiêu đề 10 cột chuẩn */}
+              {/* Dòng 6: Tiêu đề 12 cột chuẩn */}
               <tr className="bg-slate-950 text-slate-200 font-extrabold text-[11px] uppercase">
-                <td className="py-2.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500">
+                <td className="py-2.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500">
                   6
                 </td>
                 <td className="py-2.5 px-2 border-r border-slate-800 text-center w-12">STT</td>
                 <td className="py-2.5 px-2.5 border-r border-slate-800 w-32">MSHS</td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 min-w-[190px]">HỌ TÊN</td>
-                <td className="py-2.5 px-2 border-r border-slate-800 text-center w-24">LỚP</td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 min-w-[140px]">MÔN</td>
+                <td className="py-2.5 px-2.5 border-r border-slate-800 min-w-[180px]">HỌ TÊN</td>
+                <td className="py-2.5 px-2 border-r border-slate-800 text-center w-20">LỚP</td>
+                <td className="py-2.5 px-2.5 border-r border-slate-800 min-w-[130px]">MÔN</td>
                 <td className="py-2.5 px-2 border-r border-slate-800 text-center w-28">
                   SỐ BUỔI HỌC
                 </td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-36">
-                  HỌC PHÍ {standardSessionsCount} BUỔI
+                <td className="py-2.5 px-2 border-r border-slate-800 text-center w-24">
+                  ĐÃ HỌC
                 </td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-32">
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-28">
                   HỌC PHÍ/BUỔI
                 </td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-44 bg-emerald-950/30 text-emerald-300">
-                  HỌC PHÍ THỰC ĐÓNG THEO SỐ BUỔI HỌC
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-36 bg-sky-950/30 text-sky-300">
+                  HP THEO SỐ BUỔI
                 </td>
-                <td className="py-2.5 px-2.5 min-w-[180px]">GHI CHÚ</td>
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-32 bg-emerald-950/30 text-emerald-300">
+                  ĐÃ THU
+                </td>
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right w-32 bg-rose-950/20 text-rose-300">
+                  CÒN NỢ
+                </td>
+                <td className="py-2.5 px-2.5 min-w-[230px]">GHI CHÚ</td>
               </tr>
 
-              {/* Các dòng dữ liệu học sinh tương tác trực tiếp */}
+              {/* Các dòng dữ liệu học sinh */}
               {visibleRows.length === 0 ? (
                 <tr>
-                  <td className="py-2 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                  <td className="py-2 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                     7
                   </td>
-                  <td colSpan={10} className="py-10 text-center text-slate-400">
+                  <td colSpan={12} className="py-10 text-center text-slate-400">
                     Chưa có học sinh ghi danh trong bộ lọc này. Bạn có thể đổi bộ lọc hoặc bấm{' '}
                     <button
                       type="button"
@@ -1017,22 +1229,31 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                 visibleRows.map((row, idx) => {
                   const excelRowNumber = idx + 7;
                   const isRowSelected = selectedRowId === row.rowId;
+                  const hasWarning = row.missingRegisteredSessions || row.hasMultipleInvoices;
+                  const isFullyPaid =
+                    !row.hasMultipleInvoices &&
+                    !row.missingRegisteredSessions &&
+                    row.remainingDebt === 0;
 
                   return (
                     <tr
                       key={row.rowId}
                       onClick={() => setSelectedRowId(row.rowId)}
                       className={`transition-colors ${
-                        isRowSelected ? 'bg-amber-500/10' : 'hover:bg-slate-800/50'
+                        isRowSelected
+                          ? 'bg-amber-500/10'
+                          : hasWarning
+                          ? 'bg-amber-950/15 hover:bg-amber-950/25'
+                          : 'hover:bg-slate-800/50'
                       }`}
                     >
                       {/* Số thứ tự dòng Excel */}
-                      <td className="py-1 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500 bg-slate-950">
+                      <td className="py-1 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500 bg-slate-950">
                         {excelRowNumber}
                       </td>
 
                       {/* Cột A: STT */}
-                      <td className="p-0 border-r border-slate-800 text-center font-mono font-bold text-slate-300">
+                      <td className="p-0 border-r border-slate-800 text-center font-bold text-slate-300">
                         {idx + 1}
                       </td>
 
@@ -1049,10 +1270,8 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                               rowIndex: idx,
                             })
                           }
-                          onChange={e =>
-                            handleUpdateCell(row.rowId, 'studentCode', e.target.value)
-                          }
-                          className="w-full py-1.5 px-2.5 bg-transparent font-mono text-amber-300 font-semibold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
+                          onChange={e => handleUpdateCell(row.rowId, 'studentCode', e.target.value)}
+                          className="w-full py-1.5 px-2.5 bg-transparent text-amber-300 font-semibold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
                         />
                       </td>
 
@@ -1069,14 +1288,12 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                               rowIndex: idx,
                             })
                           }
-                          onChange={e =>
-                            handleUpdateCell(row.rowId, 'studentName', e.target.value)
-                          }
+                          onChange={e => handleUpdateCell(row.rowId, 'studentName', e.target.value)}
                           className="w-full py-1.5 px-2.5 bg-transparent text-white font-bold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
                         />
                       </td>
 
-                      {/* Cột D: LỚP (Lớp phổ thông regular_class) */}
+                      {/* Cột D: LỚP */}
                       <td className="p-0 border-r border-slate-800">
                         <input
                           type="text"
@@ -1092,7 +1309,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                           onChange={e =>
                             handleUpdateCell(row.rowId, 'regularClass', e.target.value)
                           }
-                          className="w-full py-1.5 px-2 bg-transparent text-center font-mono text-cyan-300 font-bold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
+                          className="w-full py-1.5 px-2 bg-transparent text-center text-cyan-300 font-bold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
                         />
                       </td>
 
@@ -1109,51 +1326,59 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                               rowIndex: idx,
                             })
                           }
-                          onChange={e =>
-                            handleUpdateCell(row.rowId, 'subjectName', e.target.value)
-                          }
+                          onChange={e => handleUpdateCell(row.rowId, 'subjectName', e.target.value)}
                           className="w-full py-1.5 px-2.5 bg-transparent text-slate-200 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
                         />
                       </td>
 
-                      {/* Cột F: SỐ BUỔI HỌC */}
+                      {/* Cột F: SỐ BUỔI HỌC (null -> hiển thị "—" kèm cảnh báo) */}
                       <td className="p-0 border-r border-slate-800">
-                        <input
-                          type="number"
-                          min={0}
-                          value={row.sessions}
-                          onFocus={() =>
-                            setSelectedCellInfo({
-                              coord: `F${excelRowNumber}`,
-                              label: 'SỐ BUỔI HỌC',
-                              value: row.sessions,
-                              rowIndex: idx,
-                            })
-                          }
-                          onChange={e => handleUpdateCell(row.rowId, 'sessions', e.target.value)}
-                          className="w-full py-1.5 px-2 bg-transparent text-center font-mono font-extrabold text-white focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
-                        />
+                        <div className="flex items-center justify-center gap-1 px-1">
+                          {row.sessions === null && (
+                            <span
+                              title="Thiếu registered_sessions trong enrollments — cần kiểm tra"
+                              className="inline-flex items-center shrink-0"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                            </span>
+                          )}
+                          <input
+                            type="number"
+                            min={0}
+                            value={row.sessions === null ? '' : row.sessions}
+                            placeholder="—"
+                            onFocus={() =>
+                              setSelectedCellInfo({
+                                coord: `F${excelRowNumber}`,
+                                label: 'SỐ BUỔI HỌC',
+                                value: row.sessions === null ? '—' : row.sessions,
+                                rowIndex: idx,
+                              })
+                            }
+                            onChange={e => handleUpdateCell(row.rowId, 'sessions', e.target.value)}
+                            className={`w-full py-1.5 px-1.5 bg-transparent text-center font-extrabold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400 ${
+                              row.sessions === null
+                                ? 'text-amber-300 placeholder:text-amber-300 placeholder:font-extrabold'
+                                : 'text-white'
+                            }`}
+                          />
+                        </div>
                       </td>
 
-                      {/* Cột G: HỌC PHÍ 16 BUỔI */}
-                      <td className="p-0 border-r border-slate-800">
-                        <input
-                          type="number"
-                          step={10000}
-                          value={row.standardCourseFee}
-                          onFocus={() =>
-                            setSelectedCellInfo({
-                              coord: `G${excelRowNumber}`,
-                              label: `HỌC PHÍ ${standardSessionsCount} BUỔI`,
-                              value: row.standardCourseFee,
-                              rowIndex: idx,
-                            })
-                          }
-                          onChange={e =>
-                            handleUpdateCell(row.rowId, 'standardCourseFee', e.target.value)
-                          }
-                          className="w-full py-1.5 px-2.5 bg-transparent text-right font-mono text-slate-300 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
-                        />
+                      {/* Cột G: ĐÃ HỌC (COUNT DISTINCT session_date với status='present') */}
+                      <td
+                        onClick={() =>
+                          setSelectedCellInfo({
+                            coord: `G${excelRowNumber}`,
+                            label: 'ĐÃ HỌC',
+                            value: `${row.attendedSessions}/${row.sessions ?? '—'}`,
+                            rowIndex: idx,
+                          })
+                        }
+                        className="py-1.5 px-2 border-r border-slate-800 text-center font-bold text-sky-300"
+                        title="Số ngày có mặt (status = present, đã loại trùng ngày)"
+                      >
+                        {row.attendedSessions}/{row.sessions ?? '—'}
                       </td>
 
                       {/* Cột H: HỌC PHÍ/BUỔI */}
@@ -1173,32 +1398,85 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                           onChange={e =>
                             handleUpdateCell(row.rowId, 'ratePerSession', e.target.value)
                           }
-                          className="w-full py-1.5 px-2.5 bg-transparent text-right font-mono text-amber-300 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
+                          className="w-full py-1.5 px-2.5 bg-transparent text-right text-amber-300 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
                         />
                       </td>
 
-                      {/* Cột I: HỌC PHÍ THỰC ĐÓNG THEO SỐ BUỔI HỌC */}
-                      <td className="p-0 border-r border-slate-800 bg-emerald-950/15">
+                      {/* Cột I: HP THEO SỐ BUỔI */}
+                      <td className="p-0 border-r border-slate-800 bg-sky-950/15">
                         <input
                           type="number"
                           step={10000}
-                          value={row.actualPaidAmount}
+                          value={row.tuitionBySessions === null ? '' : row.tuitionBySessions}
+                          placeholder="—"
                           onFocus={() =>
                             setSelectedCellInfo({
                               coord: `I${excelRowNumber}`,
-                              label: 'HỌC PHÍ THỰC ĐÓNG THEO SỐ BUỔI HỌC',
-                              value: row.actualPaidAmount,
+                              label: 'HP THEO SỐ BUỔI',
+                              value:
+                                row.tuitionBySessions === null ? '—' : row.tuitionBySessions,
                               rowIndex: idx,
                             })
                           }
                           onChange={e =>
-                            handleUpdateCell(row.rowId, 'actualPaidAmount', e.target.value)
+                            handleUpdateCell(row.rowId, 'tuitionBySessions', e.target.value)
                           }
-                          className="w-full py-1.5 px-2.5 bg-transparent text-right font-mono font-extrabold text-emerald-400 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-emerald-400"
+                          className={`w-full py-1.5 px-2.5 bg-transparent text-right font-bold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-sky-400 ${
+                            row.tuitionBySessions === null
+                              ? 'text-amber-300 placeholder:text-amber-300'
+                              : 'text-sky-300'
+                          }`}
                         />
                       </td>
 
-                      {/* Cột J: GHI CHÚ */}
+                      {/* Cột J: ĐÃ THU */}
+                      <td className="p-0 border-r border-slate-800 bg-emerald-950/15">
+                        <input
+                          type="number"
+                          step={10000}
+                          value={row.paidAmount}
+                          onFocus={() =>
+                            setSelectedCellInfo({
+                              coord: `J${excelRowNumber}`,
+                              label: 'ĐÃ THU',
+                              value: row.paidAmount,
+                              rowIndex: idx,
+                            })
+                          }
+                          onChange={e => handleUpdateCell(row.rowId, 'paidAmount', e.target.value)}
+                          className="w-full py-1.5 px-2.5 bg-transparent text-right font-extrabold text-emerald-400 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-emerald-400"
+                        />
+                      </td>
+
+                      {/* Cột K: CÒN NỢ */}
+                      <td className="p-0 border-r border-slate-800 bg-rose-950/10">
+                        <input
+                          type="number"
+                          step={10000}
+                          value={row.remainingDebt === null ? '' : row.remainingDebt}
+                          placeholder="—"
+                          onFocus={() =>
+                            setSelectedCellInfo({
+                              coord: `K${excelRowNumber}`,
+                              label: 'CÒN NỢ',
+                              value: row.remainingDebt === null ? '—' : row.remainingDebt,
+                              rowIndex: idx,
+                            })
+                          }
+                          onChange={e =>
+                            handleUpdateCell(row.rowId, 'remainingDebt', e.target.value)
+                          }
+                          className={`w-full py-1.5 px-2.5 bg-transparent text-right font-bold focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-rose-400 ${
+                            row.remainingDebt === null
+                              ? 'text-amber-300 placeholder:text-amber-300'
+                              : row.remainingDebt > 0
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                          }`}
+                        />
+                      </td>
+
+                      {/* Cột L: GHI CHÚ */}
                       <td className="p-0">
                         <input
                           type="text"
@@ -1206,14 +1484,20 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
                           placeholder="Nhập ghi chú..."
                           onFocus={() =>
                             setSelectedCellInfo({
-                              coord: `J${excelRowNumber}`,
+                              coord: `L${excelRowNumber}`,
                               label: 'GHI CHÚ',
                               value: row.note,
                               rowIndex: idx,
                             })
                           }
                           onChange={e => handleUpdateCell(row.rowId, 'note', e.target.value)}
-                          className="w-full py-1.5 px-2.5 bg-transparent text-slate-300 placeholder-slate-600 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400"
+                          className={`w-full py-1.5 px-2.5 bg-transparent placeholder-slate-600 focus:outline-none focus:bg-slate-800 focus:ring-1 focus:ring-amber-400 ${
+                            row.hasMultipleInvoices || row.missingRegisteredSessions
+                              ? 'text-amber-300 font-semibold'
+                              : isFullyPaid
+                              ? 'text-emerald-300 font-semibold'
+                              : 'text-slate-300'
+                          }`}
                         />
                       </td>
                     </tr>
@@ -1222,54 +1506,60 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
               )}
 
               {/* PHẦN TỔNG HỢP CHÂN TRANG (FOOTER ROWS) */}
-              {/* Dòng TỔNG CỘNG HỌC PHÍ THỰC THU */}
+              {/* Dòng TỔNG CỘNG */}
               <tr className="bg-slate-950/95 border-t-2 border-slate-700 font-extrabold">
-                <td className="py-2.5 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500">
+                <td className="py-2.5 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500">
                   {visibleRows.length + 7}
                 </td>
                 <td colSpan={7} className="py-2.5 px-3 border-r border-slate-800 text-right text-slate-400">
-                  TỔNG CỘNG HỌC PHÍ THỰC THU ({spreadsheetRows.length} HỌC SINH):
+                  TỔNG CỘNG ({spreadsheetRows.length} HỌC SINH):
                 </td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right font-mono text-white">
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right text-white">
                   TỔNG
                 </td>
-                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right font-mono text-sm text-emerald-400 bg-emerald-950/30">
-                  {formatVND(summaryTotals.totalActualPaid)}
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right text-sm text-sky-300 bg-sky-950/30">
+                  {formatVND(summaryTotals.totalTuitionBySessions)}
                 </td>
-                <td className="py-2.5 px-2.5 text-[11px] font-mono text-slate-500">
-                  =SUM(I7:I{Math.max(7, visibleRows.length + 6)})
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right text-sm text-emerald-400 bg-emerald-950/30">
+                  {formatVND(summaryTotals.totalPaidAmount)}
+                </td>
+                <td className="py-2.5 px-2.5 border-r border-slate-800 text-right text-sm text-rose-400 bg-rose-950/20">
+                  {formatVND(summaryTotals.totalRemainingDebt)}
+                </td>
+                <td className="py-2.5 px-2.5 text-[11px] text-slate-500">
+                  =SUM(J7:J{Math.max(7, visibleRows.length + 6)})
                 </td>
               </tr>
 
               {/* Dòng SỐ TIỀN BÊN A ĐƯỢC HƯỞNG */}
               <tr className="bg-slate-950/90 font-extrabold">
-                <td className="py-2 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500">
+                <td className="py-2 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500">
                   {visibleRows.length + 8}
                 </td>
-                <td colSpan={8} className="py-2 px-3 border-r border-slate-800 text-right text-amber-300">
+                <td colSpan={9} className="py-2 px-3 border-r border-slate-800 text-right text-amber-300">
                   SỐ TIỀN {partyALabel} ĐƯỢC HƯỞNG ({ratioAPercent}%):
                 </td>
-                <td className="py-2 px-2.5 border-r border-slate-800 text-right font-mono text-sm text-amber-300 bg-amber-950/20">
+                <td className="py-2 px-2.5 border-r border-slate-800 text-right text-sm text-amber-300 bg-amber-950/20">
                   {formatVND(summaryTotals.partyAAmount)}
                 </td>
-                <td className="py-2 px-2.5 text-[11px] font-mono text-slate-500">
-                  =I{visibleRows.length + 7}*{ratioAPercent}%
+                <td colSpan={2} className="py-2 px-2.5 text-[11px] text-slate-500">
+                  =J{visibleRows.length + 7}*{ratioAPercent}%
                 </td>
               </tr>
 
               {/* Dòng SỐ TIỀN BÊN B ĐƯỢC HƯỞNG */}
               <tr className="bg-slate-950/90 font-extrabold">
-                <td className="py-2 px-2 border-r border-slate-800 text-center font-mono text-[10px] text-slate-500">
+                <td className="py-2 px-2 border-r border-slate-800 text-center text-[10px] text-slate-500">
                   {visibleRows.length + 9}
                 </td>
-                <td colSpan={8} className="py-2 px-3 border-r border-slate-800 text-right text-cyan-300">
+                <td colSpan={9} className="py-2 px-3 border-r border-slate-800 text-right text-cyan-300">
                   SỐ TIỀN {partyBLabel} ĐƯỢC HƯỞNG ({ratioBPercent}%):
                 </td>
-                <td className="py-2 px-2.5 border-r border-slate-800 text-right font-mono text-sm text-cyan-300 bg-cyan-950/20">
+                <td className="py-2 px-2.5 border-r border-slate-800 text-right text-sm text-cyan-300 bg-cyan-950/20">
                   {formatVND(summaryTotals.partyBAmount)}
                 </td>
-                <td className="py-2 px-2.5 text-[11px] font-mono text-slate-500">
-                  =I{visibleRows.length + 7}*{ratioBPercent}%
+                <td colSpan={2} className="py-2 px-2.5 text-[11px] text-slate-500">
+                  =J{visibleRows.length + 7}*{ratioBPercent}%
                 </td>
               </tr>
             </tbody>
