@@ -59,8 +59,7 @@ export const SUPABASE_TABLE_SELECT_COLUMNS: Record<string, string> = {
   teacher_contracts:
     'id,teacher_id,teacher_type,pay_model,effective_from,rate_per_period,periods_per_session,session_rate,percentage_rate,weekend_multiplier,custom_subject_rates,duration_rates,note,created_by,created_at',
   extracurricular_classes: '*',
-  students:
-    'id,code,previous_student_code,name,dob,gender,is_royal_student,campus_id,school_name,regular_class,parent_name,parent_phone,medical_notes,avatar_url,status,created_at',
+  students: '*',
   enrollments: '*',
   attendance_records:
     'id,session_id,class_id,student_id,session_date,status,note,proof_file_name,proof_url,uploaded_by,uploaded_at',
@@ -75,6 +74,7 @@ export const SUPABASE_TABLE_SELECT_COLUMNS: Record<string, string> = {
   term_subjects: '*',
   profiles: '*',
   parent_registrations: '*',
+  attendance_edit_log: '*',
 };
 
 export interface TableColumnSpec {
@@ -1426,6 +1426,7 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
         end_date: t.end_date,
         is_active: Boolean(t.is_active),
         status: t.status || 'open_enrollment',
+        backfill_until: normalizeDateStr(t.backfill_until) || null,
         description: t.description || '',
       }));
 
@@ -1570,6 +1571,10 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
       }));
 
     case 'enrollments': {
+      const classStartMap = new Map<string, string>();
+      (store.classes || []).forEach(c => {
+        if (c?.id && c?.start_date) classStartMap.set(String(c.id), normalizeDateStr(c.start_date));
+      });
       const dedupMap = new Map<string, any>();
       (store.enrollments || []).forEach(e => {
         if (!e || !e.student_id || !e.class_id) return;
@@ -1577,13 +1582,20 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
           (e.is_trial === true || (e as any).enrollment_type === 'trial') &&
           e.status !== 'active'
         );
+        const resolvedJoinedDate =
+          normalizeDateStr(e.joined_date) ||
+          normalizeDateStr(e.start_date) ||
+          classStartMap.get(String(e.class_id)) ||
+          '';
         dedupMap.set(`${e.student_id}__${e.class_id}`, {
           id: e.id,
           student_id: e.student_id,
           class_id: e.class_id,
           registered_sessions: e.registered_sessions || 24,
-          joined_date: normalizeDateStr(e.joined_date) || getTodayStrHoChiMinh(),
+          ...(resolvedJoinedDate ? { joined_date: resolvedJoinedDate } : {}),
           ...(e.start_date !== undefined ? { start_date: normalizeDateStr(e.start_date) || null } : {}),
+          ...(e.ended_on !== undefined ? { ended_on: normalizeDateStr(e.ended_on) || null } : {}),
+          ...(e.end_reason !== undefined ? { end_reason: e.end_reason || null } : {}),
           enrolled_days_of_week: e.enrolled_days_of_week || [],
           is_partial_schedule: Boolean(e.is_partial_schedule),
           is_trial: isTrial,
@@ -1595,8 +1607,12 @@ function serializeTableRowsForSupabase(tableName: string, store: AppStore): Reco
             : e.status === 'dropped' ||
               e.status === 'trial_dropped' ||
               e.status === 'completed' ||
-              e.status === 'transferred'
-            ? e.status
+              e.status === 'transferred' ||
+              e.status === 'canceled' ||
+              e.status === 'cancelled'
+            ? e.status === 'cancelled'
+              ? 'canceled'
+              : e.status
             : 'active',
           ...(e.promoted_from_enrollment_id
             ? { promoted_from_enrollment_id: e.promoted_from_enrollment_id }
@@ -1884,7 +1900,8 @@ export async function pushSingleTableToSupabase(
   if (
     safeTableName === 'app_users' ||
     safeTableName === 'profiles' ||
-    safeTableName === 'teacher_checkins'
+    safeTableName === 'teacher_checkins' ||
+    safeTableName === 'attendance_edit_log'
   ) {
     return {
       success: true,
@@ -1999,6 +2016,7 @@ export async function pullAllTablesFromSupabase(
             end_date: t.end_date,
             is_active: t.is_active ?? (t.status === 'open_enrollment' || t.status === 'in_progress'),
             status: t.status || 'open_enrollment',
+            backfill_until: normalizeDateStr(t.backfill_until) || null,
             description: t.description || '',
           }));
           break;
@@ -2071,9 +2089,22 @@ export async function pullAllTablesFromSupabase(
             const dob = r.dob || r.birth_date || '2016-01-01';
             const regularClass = r.regular_class || r.class_name || '';
             const campusId = resolveStudentCampusId(r);
+            const officialCode =
+              r.regular_student_code ||
+              r.student_id_official ||
+              r.school_student_code ||
+              r.official_student_code ||
+              r.mshs ||
+              undefined;
             return {
               id: r.id,
               code: r.code,
+              regular_student_code: officialCode,
+              student_id_official: r.student_id_official || officialCode,
+              ...(r.school_student_code ? { school_student_code: r.school_student_code } : {}),
+              ...(r.official_student_code ? { official_student_code: r.official_student_code } : {}),
+              ...(r.student_code ? { student_code: r.student_code } : {}),
+              ...(r.mshs ? { mshs: r.mshs } : {}),
               previous_student_code: r.previous_student_code || undefined,
               name: r.name,
               dob,
@@ -2092,7 +2123,7 @@ export async function pullAllTablesFromSupabase(
               avatar_url: r.avatar_url || undefined,
               status: r.status || 'active',
               created_at: r.created_at || getTodayStrHoChiMinh(),
-            };
+            } as Student;
           });
           break;
         case 'enrollments':
@@ -2109,11 +2140,13 @@ export async function pullAllTablesFromSupabase(
               joined_date:
                 normalizeDateStr(r.joined_date) ||
                 normalizeDateStr(r.start_date) ||
-                getTodayStrHoChiMinh(),
+                '',
               start_date: normalizeDateStr(r.start_date) || undefined,
               dropped_date:
                 normalizeDateStr(r.dropped_date || r.left_date || r.withdrawn_date) || undefined,
               end_date: normalizeDateStr(r.end_date) || undefined,
+              ended_on: normalizeDateStr(r.ended_on) || null,
+              end_reason: r.end_reason || null,
               enrolled_days_of_week: Array.isArray(r.enrolled_days_of_week) ? r.enrolled_days_of_week : undefined,
               is_partial_schedule: Boolean(r.is_partial_schedule),
               is_trial: isTrial,
@@ -2124,7 +2157,9 @@ export async function pullAllTablesFromSupabase(
                 : r.status === 'dropped' ||
                   r.status === 'trial_dropped' ||
                   r.status === 'completed' ||
-                  r.status === 'transferred'
+                  r.status === 'transferred' ||
+                  r.status === 'canceled' ||
+                  r.status === 'cancelled'
                 ? r.status
                 : 'active',
               promoted_from_enrollment_id: r.promoted_from_enrollment_id || undefined,
@@ -2310,6 +2345,22 @@ export async function pullAllTablesFromSupabase(
     // ignore
   }
 
+  try {
+    const { data: editLogsData } = await client
+      .from('attendance_edit_log')
+      .select<string, any>(SUPABASE_TABLE_SELECT_COLUMNS.attendance_edit_log)
+      .order('created_at', { ascending: false })
+      .range(0, 499);
+    if (Array.isArray(editLogsData) && editLogsData.length > 0) {
+      nextStore.attendanceEditLogs = editLogsData.map((r: any) =>
+        mapSupabaseRowToStoreEntity('attendance_edit_log', r)
+      );
+      totalPulled += editLogsData.length;
+    }
+  } catch {
+    // ignore
+  }
+
   return {
     success: true,
     updatedStore: nextStore,
@@ -2404,6 +2455,7 @@ export const SUPABASE_TABLE_TO_STORE_KEY: Record<string, keyof AppStore> = {
   credit_notes: 'makeupCredits',
   parent_registrations: 'parentRegistrations',
   term_subjects: 'termSubjects',
+  attendance_edit_log: 'attendanceEditLogs',
 };
 
 /**
@@ -2424,6 +2476,7 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
         end_date: r.end_date,
         is_active: r.is_active ?? (r.status === 'open_enrollment' || r.status === 'in_progress'),
         status: r.status || 'open_enrollment',
+        backfill_until: normalizeDateStr(r.backfill_until) || null,
         description: r.description || '',
       };
 
@@ -2489,9 +2542,22 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
       const dob = r.dob || r.birth_date || r.date_of_birth || '2016-01-01';
       const regularClass = r.regular_class || r.class_name || r.grade_level || r.grade || '';
       const campusId = resolveStudentCampusId(r);
+      const officialCode =
+        r.regular_student_code ||
+        r.student_id_official ||
+        r.school_student_code ||
+        r.official_student_code ||
+        r.mshs ||
+        undefined;
       return {
         id: r.id || r.code || r.student_code,
         code: r.code || r.student_code || r.id,
+        regular_student_code: officialCode,
+        student_id_official: r.student_id_official || officialCode,
+        ...(r.school_student_code ? { school_student_code: r.school_student_code } : {}),
+        ...(r.official_student_code ? { official_student_code: r.official_student_code } : {}),
+        ...(r.student_code ? { student_code: r.student_code } : {}),
+        ...(r.mshs ? { mshs: r.mshs } : {}),
         previous_student_code: r.previous_student_code || undefined,
         name: r.name || r.full_name,
         dob,
@@ -2526,11 +2592,13 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
         joined_date:
           normalizeDateStr(r.joined_date) ||
           normalizeDateStr(r.start_date) ||
-          getTodayStrHoChiMinh(),
+          '',
         start_date: normalizeDateStr(r.start_date) || undefined,
         dropped_date:
           normalizeDateStr(r.dropped_date || r.left_date || r.withdrawn_date) || undefined,
         end_date: normalizeDateStr(r.end_date) || undefined,
+        ended_on: normalizeDateStr(r.ended_on) || null,
+        end_reason: r.end_reason || null,
         enrolled_days_of_week: Array.isArray(r.enrolled_days_of_week) ? r.enrolled_days_of_week : undefined,
         is_partial_schedule: Boolean(r.is_partial_schedule),
         is_trial: isTrial,
@@ -2541,7 +2609,9 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
           : r.status === 'dropped' ||
             r.status === 'trial_dropped' ||
             r.status === 'completed' ||
-            r.status === 'transferred'
+            r.status === 'transferred' ||
+            r.status === 'canceled' ||
+            r.status === 'cancelled'
           ? r.status
           : 'active',
         promoted_from_enrollment_id: r.promoted_from_enrollment_id || undefined,
@@ -2872,6 +2942,22 @@ export function mapSupabaseRowToStoreEntity(tableName: string, r: any): any {
       };
     }
 
+    case 'attendance_edit_log':
+      return {
+        id: r.id,
+        class_id: r.class_id,
+        session_date: normalizeDateStr(r.session_date),
+        student_id: r.student_id || null,
+        target: r.target === 'teacher' ? 'teacher' : 'student',
+        old_value: r.old_value ?? null,
+        new_value: r.new_value ?? null,
+        reason: r.reason || '',
+        class_ended: Boolean(r.class_ended),
+        impact: r.impact ?? null,
+        edited_by_name: r.edited_by_name || '',
+        created_at: r.created_at || undefined,
+      };
+
     default:
       return r;
   }
@@ -3071,6 +3157,51 @@ export async function syncStoreDeltaToSupabase(
           })
           .catch((err) => {
             emitSupabaseSyncStatus('error', err?.message || 'Lỗi đồng bộ');
+          });
+      }
+    }
+  }
+
+  // Bảng attendance_edit_log là append-only (RLS chỉ cho phép INSERT, cấm UPDATE/DELETE)
+  const prevEditLogs = prevStore.attendanceEditLogs || [];
+  const nextEditLogs = nextStore.attendanceEditLogs || [];
+  if (nextEditLogs !== prevEditLogs) {
+    const prevLogIds = new Set(prevEditLogs.map(l => String(l.id)));
+    const newEditLogs = nextEditLogs.filter(l => l && l.id && !prevLogIds.has(String(l.id)));
+    if (newEditLogs.length > 0) {
+      newEditLogs.forEach(logItem => {
+        events.push({
+          table: 'attendance_edit_log',
+          eventType: 'INSERT',
+          new: logItem,
+          old: {},
+          commit_timestamp: nowIso,
+          originClientId,
+        });
+      });
+
+      if (client) {
+        const rowsToInsert = newEditLogs.map(l => ({
+          id: l.id,
+          class_id: l.class_id,
+          session_date: normalizeDateStr(l.session_date),
+          student_id: l.student_id || null,
+          target: l.target,
+          old_value: l.old_value ?? null,
+          new_value: l.new_value ?? null,
+          reason: l.reason,
+          class_ended: Boolean(l.class_ended),
+          impact: l.impact ?? null,
+          edited_by_name: l.edited_by_name || 'Hệ thống',
+        }));
+        Promise.resolve(client.from('attendance_edit_log').insert(rowsToInsert))
+          .then(({ error }) => {
+            if (error) {
+              console.warn('[SupabaseSync] Lỗi INSERT attendance_edit_log:', error.message);
+            }
+          })
+          .catch(() => {
+            // ignore
           });
       }
     }

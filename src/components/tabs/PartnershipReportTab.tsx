@@ -29,6 +29,7 @@ import {
 } from '../../services/partnershipReportExport';
 import { showToast } from '../../lib/toast';
 import { sortByLabelVi } from '../../utils/sortVi';
+import { getSupabaseClient, supabase } from '../../supabaseClient';
 
 interface PartnershipReportTabProps {
   store: AppStore;
@@ -41,6 +42,24 @@ interface EditableSpreadsheetRow extends PartnershipReportItem {
 }
 
 const EXCEL_COL_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
+
+// Hàm lấy mã học sinh chính khóa chuẩn xác cho cột MSHS (ưu tiên mã chính khóa của trường)
+const getOfficialStudentCode = (student: any): string => {
+  if (!student) return '';
+  const officialCode =
+    student.regular_student_code ||
+    student.student_id_official ||
+    student.school_student_code ||
+    student.official_student_code ||
+    student.student_code ||
+    student.mshs ||
+    '';
+  if (String(officialCode).trim() !== '') {
+    return String(officialCode).trim();
+  }
+  // Chỉ fallback về mã hệ thống ngoại khóa (code / id dạng RY-...) nếu HS ngoài trường hoặc chưa có mã chính khóa
+  return String(student.code || student.id || '').trim();
+};
 
 export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
   store,
@@ -79,6 +98,38 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     value: string | number;
     rowIndex?: number;
   } | null>(null);
+
+  // Cache hồ sơ học sinh mới nhất từ Supabase (đảm bảo luôn có regular_student_code / student_id_official)
+  const [remoteStudentsById, setRemoteStudentsById] = useState<Record<string, any>>({});
+  const [isSyncingSource, setIsSyncingSource] = useState<boolean>(false);
+
+  const fetchLatestStudentsFromSupabase = React.useCallback(async (): Promise<Record<string, any> | null> => {
+    const client = getSupabaseClient() || supabase;
+    if (!client) return null;
+    try {
+      const { data, error } = await client
+        .from('students')
+        .select('*')
+        .range(0, 4999);
+      if (error || !Array.isArray(data)) return null;
+      const map: Record<string, any> = {};
+      data.forEach((row: any) => {
+        if (!row) return;
+        const sid = String(row.id || '');
+        const scode = String(row.code || '');
+        if (sid) map[sid] = row;
+        if (scode && !map[scode]) map[scode] = row;
+      });
+      setRemoteStudentsById(map);
+      return map;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchLatestStudentsFromSupabase();
+  }, [fetchLatestStudentsFromSupabase]);
 
   // Khi đổi môn học thì reset lọc lớp về 'all'
   useEffect(() => {
@@ -197,7 +248,26 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
 
     relevantEnrollments.forEach((enr, index) => {
       const cls = classMap.get(enr.class_id);
-      const student = studentMap.get(enr.student_id);
+      const baseStudent = studentMap.get(enr.student_id);
+      const remoteStudent =
+        remoteStudentsById[String(enr.student_id)] ||
+        (baseStudent?.code ? remoteStudentsById[String(baseStudent.code)] : undefined);
+      const student = baseStudent
+        ? {
+            ...baseStudent,
+            ...(remoteStudent || {}),
+            regular_student_code:
+              remoteStudent?.regular_student_code ||
+              baseStudent.regular_student_code ||
+              remoteStudent?.student_id_official ||
+              (baseStudent as any).student_id_official,
+            student_id_official:
+              remoteStudent?.student_id_official ||
+              (baseStudent as any).student_id_official ||
+              remoteStudent?.regular_student_code ||
+              baseStudent.regular_student_code,
+          }
+        : remoteStudent;
       if (!cls || !student) return;
 
       const subject = subjectMap.get(cls.subject_id);
@@ -253,10 +323,12 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
         noteParts.push(String(proRataNote));
       }
 
+      const officialMshs = getOfficialStudentCode(student);
+
       resultRows.push({
         rowId: `row_${enr.id}_${index}`,
         stt: index + 1,
-        studentCode: student.code || `HS-${index + 1}`,
+        studentCode: officialMshs || `HS-${index + 1}`,
         studentName: student.name || '',
         regularClass: student.regular_class || student.grade || '',
         subjectName,
@@ -282,6 +354,7 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     store.students,
     store.subjects,
     store.invoices,
+    remoteStudentsById,
     matchingClasses,
     classFilter,
     standardSessionsCount,
@@ -405,11 +478,17 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
     }
   };
 
-  // Khôi phục dữ liệu gốc từ Store
-  const handleResetSpreadsheet = () => {
-    setSpreadsheetRows(buildSourceRows);
-    setSelectedRowId(null);
-    showToast('Đã đồng bộ lại dữ liệu gốc từ Hệ thống.', 'success');
+  // Khôi phục dữ liệu gốc từ Store & đồng bộ lại mã học sinh chính khóa mới nhất từ Supabase
+  const handleResetSpreadsheet = async () => {
+    setIsSyncingSource(true);
+    try {
+      await fetchLatestStudentsFromSupabase();
+      setSpreadsheetRows(buildSourceRows);
+      setSelectedRowId(null);
+      showToast('Đã đồng bộ lại dữ liệu gốc từ Hệ thống.', 'success');
+    } finally {
+      setIsSyncingSource(false);
+    }
   };
 
   // Tính tổng cộng cuối bảng
@@ -508,11 +587,12 @@ export const PartnershipReportTab: React.FC<PartnershipReportTabProps> = ({
             <button
               type="button"
               onClick={handleResetSpreadsheet}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+              disabled={isSyncingSource}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-60 text-slate-300 border border-slate-700 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
               title="Khôi phục bảng tính về dữ liệu gốc từ Hệ thống"
             >
-              <RotateCcw className="w-4 h-4" />
-              <span>Đồng Bộ Lại Dữ Liệu Gốc</span>
+              <RotateCcw className={`w-4 h-4 ${isSyncingSource ? 'animate-spin' : ''}`} />
+              <span>{isSyncingSource ? 'Đang đồng bộ...' : 'Đồng Bộ Lại Dữ Liệu Gốc'}</span>
             </button>
 
             <button

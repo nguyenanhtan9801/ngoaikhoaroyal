@@ -102,6 +102,7 @@ export interface AcademicTerm {
   total_weeks?: number;
   is_active: boolean;
   status: TermStatus;
+  backfill_until?: string | null;
   description?: string;
 }
 
@@ -440,6 +441,13 @@ export interface Student {
 
 export type TeacherWorkSession = TeacherAttendanceRecord;
 
+export type EnrollmentEndReason =
+  | 'promoted'
+  | 'finished'
+  | 'dropped'
+  | 'transferred'
+  | 'canceled';
+
 export interface Enrollment {
   id: string;
   student_id: string;
@@ -449,9 +457,11 @@ export interface Enrollment {
   start_date?: string | null;
   dropped_date?: string | null;
   end_date?: string | null;
+  ended_on?: string | null;
+  end_reason?: EnrollmentEndReason | null;
   enrolled_days_of_week?: string[];     // Mảng các thứ bé thực học (VD: ['T2'] thay vì ['T2', 'T4'])
   is_partial_schedule?: boolean;        // Đánh dấu học bán phần theo tuần (1 phần buổi trong tuần)
-  status: 'trial' | 'active' | 'trial_dropped' | 'transferred' | 'completed' | 'dropped';
+  status: 'trial' | 'active' | 'trial_dropped' | 'transferred' | 'completed' | 'dropped' | 'canceled' | 'cancelled';
   is_trial?: boolean;                    // Đánh dấu lớp này bắt đầu bằng học thử
   trial_session_date?: string;          // Ngày diễn ra buổi học thử đầu tiên
   trial_attended?: boolean;             // Buổi thử đã được điểm danh hay chưa
@@ -782,6 +792,7 @@ export type LogActionType =
   | 'TEACHER_CHECKIN_MANUAL'  // Check-in thủ công giáo viên
   | 'CLASS_PROMOTION'         // Lên lớp / Chuyển học sinh sang khóa mới
   | 'TUITION_MANUAL_OVERRIDE' // Sửa tay số buổi / học phí khi lên lớp
+  | 'PAYROLL_REOPEN'          // Mở lại kỳ quyết toán lương GV để chỉnh sửa hồi tố
   | 'BACKUP_EXPORT';          // Sao lưu dữ liệu hệ thống
 
 export interface ClassPromotionStudentItem {
@@ -862,6 +873,21 @@ export interface AuditLogRecord {
   };
 }
 
+export interface AttendanceEditLogRecord {
+  id: string;
+  class_id: string;
+  session_date: string;
+  student_id: string | null;
+  target: 'student' | 'teacher';
+  old_value: Record<string, any> | null;
+  new_value: Record<string, any> | null;
+  reason: string;
+  class_ended: boolean;
+  impact?: Record<string, any> | null;
+  edited_by_name: string;
+  created_at?: string;
+}
+
 export interface PayrollRateConfig {
   permanent_session_rate?: number;   // Đơn giá chuẩn / buổi cho GV Cơ Hữu (Mặc định: 300.000 đ/buổi)
   visiting_session_rate?: number;    // Đơn giá chuẩn / buổi cho GV Thỉnh Giảng (Mặc định: 270.000 đ/buổi)
@@ -917,6 +943,7 @@ export interface AppStore {
   parentRegistrations: ParentRegistration[];
   notifications: SystemNotification[];
   auditLogs: AuditLogRecord[];
+  attendanceEditLogs?: AttendanceEditLogRecord[];
   telecomConfig: {
     zaloZnsEnabled: boolean;
     smsBrandnameEnabled: boolean;

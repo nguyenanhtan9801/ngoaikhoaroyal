@@ -955,6 +955,8 @@ export const FinancePayrollTab: React.FC<FinancePayrollTabProps> = ({
             status: 'transferred' as const,
             end_date: effectiveTransferDate,
             dropped_date: effectiveTransferDate,
+            ended_on: effectiveTransferDate,
+            end_reason: 'transferred' as const,
           };
         }
         return e;

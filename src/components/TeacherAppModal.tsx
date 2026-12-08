@@ -523,9 +523,7 @@ export const TeacherAppModal: React.FC<TeacherAppModalProps> = ({
                         ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
                         : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
                     }`}>
-                      {statusDisplay.tone === 'upcoming'
-                        ? `${statusDisplay.label} – ${formatDateVN(getEnrollmentStartDate(enr, currentClass) || classBounds?.startDate)}`
-                        : statusDisplay.label}
+                      {statusDisplay.label}
                     </span>
 
                     {promotedTarget && (

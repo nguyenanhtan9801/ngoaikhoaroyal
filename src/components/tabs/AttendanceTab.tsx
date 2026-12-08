@@ -30,7 +30,8 @@ import {
   Server,
   Building2,
   FolderOpen,
-  PlusCircle
+  PlusCircle,
+  Unlock
 } from 'lucide-react';
 import { 
   AppStore, 
@@ -66,7 +67,12 @@ import {
   getEnrollmentStatusDisplay,
   getPromotedTargetInfo,
 } from '../../lib/storage';
-import { ExtracurricularClass, Student, ClassSession, AttendanceRecord, TeacherAttendanceRecord, UserRole, AppUser, Enrollment, TuitionInvoice } from '../../types';
+import {
+  getEndedClassBackfillAccess,
+  previewAttendanceImpacts,
+  applyAttendanceBackfillAndRecalculate,
+} from '../../lib/attendanceBackfill';
+import { ExtracurricularClass, Student, ClassSession, AttendanceRecord, TeacherAttendanceRecord, UserRole, AppUser, Enrollment, TuitionInvoice, AttendanceEditLogRecord } from '../../types';
 import { isPrivateStoragePath, resolveSignedFileUrl } from '../../lib/fileStorage';
 import { ViewToggle, ViewMode } from '../ViewToggle';
 import { showToast } from '../../lib/toast';
@@ -378,8 +384,25 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     () => (currentClass ? getClassPhase(currentClass, today, store.terms) : 'active'),
     [currentClass, today, store.terms]
   );
+  const [superAdminUnlocked, setSuperAdminUnlocked] = useState<boolean>(false);
+  useEffect(() => {
+    setSuperAdminUnlocked(false);
+  }, [currentClass?.id, selectedTermId]);
+
+  const backfillAccess = useMemo(
+    () =>
+      getEndedClassBackfillAccess({
+        cls: currentClass,
+        terms: store.terms,
+        todayStr: today,
+        currentUser,
+        superAdminUnlocked,
+      }),
+    [currentClass, store.terms, today, currentUser, superAdminUnlocked]
+  );
+
   const isUpcomingClass = currentClassPhase === 'upcoming';
-  const isEndedClass = currentClassPhase === 'ended';
+  const isEndedClass = backfillAccess.isEndedClass;
 
   const termWeeks = useMemo(() => {
     const termStart = (activeFilterTerm?.start_date || '2026-08-31').split('T')[0];
@@ -636,7 +659,8 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
         ((currentClassBounds.startDate && selectedDate < currentClassBounds.startDate) ||
           (currentClassBounds.endDate && selectedDate > currentClassBounds.endDate))
     );
-  const isAttendanceLocked = isFutureDate || isUpcomingClass || isOutsideClassBoundsForEnded;
+  const isAttendanceLocked =
+    isFutureDate || isUpcomingClass || isOutsideClassBoundsForEnded || !backfillAccess.canEdit;
 
   const [selectedTeacherId, setSelectedTeacherId] = useState<string>(
     currentClass?.primary_teacher_id || ''
@@ -677,6 +701,52 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
   const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null);
   const [removeProofStudentId, setRemoveProofStudentId] = useState<string | null>(null);
   const [saveConfirmModalOpen, setSaveConfirmModalOpen] = useState<boolean>(false);
+  const [editReasonInput, setEditReasonInput] = useState<string>('');
+  const [allowRedeemedCreditOverride, setAllowRedeemedCreditOverride] = useState<boolean>(false);
+  const [reopenPayrollModalOpen, setReopenPayrollModalOpen] = useState<boolean>(false);
+  const [reopenPayrollReason, setReopenPayrollReason] = useState<string>('');
+
+  const existingSessionTeacherAttsForLock = useMemo(
+    () =>
+      currentClass
+        ? (store.teacherAttendance || []).filter(
+            ta => ta.class_id === currentClass.id && ta.session_date === selectedDate
+          )
+        : [],
+    [currentClass, selectedDate, store.teacherAttendance]
+  );
+
+  const existingPrimaryAttForLock = useMemo(
+    () =>
+      existingSessionTeacherAttsForLock.find(
+        ta => ta.assigned_teacher_id === currentClass?.primary_teacher_id
+      ) || existingSessionTeacherAttsForLock[0],
+    [existingSessionTeacherAttsForLock, currentClass?.primary_teacher_id]
+  );
+
+  const existingPrimaryTeacherIdForLock =
+    existingPrimaryAttForLock?.actual_teacher_id ||
+    selectedTeacherId ||
+    currentClass?.primary_teacher_id ||
+    '';
+
+  const primaryTeacherSettled = useMemo(
+    () =>
+      Boolean(
+        currentClass &&
+          existingPrimaryTeacherIdForLock &&
+          isSessionSettledForTeacher(
+            existingPrimaryTeacherIdForLock,
+            selectedDate,
+            selectedTermId || currentClass.term_id,
+            currentClass.id,
+            store
+          )
+      ),
+    [currentClass, existingPrimaryTeacherIdForLock, selectedDate, selectedTermId, store]
+  );
+
+  const isTeacherInputsLocked = isAttendanceLocked || primaryTeacherSettled;
 
   // Cảnh báo khi đóng tab nếu đang có thay đổi chưa lưu (beforeunload)
   useEffect(() => {
@@ -712,7 +782,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     );
   }, [currentClass, selectedDate, store.attendance]);
 
-  // Deduplicated enrollments for this class (tất cả trạng thái trừ cancelled/canceled)
+  // Deduplicated enrollments for this class (bao gồm cả canceled/cancelled để áp dụng lọc theo giai đoạn)
   const allClassEnrollments = useMemo(() => {
     if (!currentClass) return [] as Enrollment[];
     const PRIORITY: Record<string, number> = {
@@ -722,15 +792,16 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       transferred: 3,
       dropped: 2,
       trial_dropped: 1,
+      canceled: 0,
+      cancelled: 0,
     };
     const byStudent = new Map<string, Enrollment>();
     for (const enr of store.enrollments || []) {
       if (enr.class_id !== currentClass.id) continue;
       const st = String(enr.status || 'active');
-      if (st === 'cancelled' || st === 'canceled') continue;
       const key = String(enr.student_id);
       const existing = byStudent.get(key);
-      if (!existing || (PRIORITY[st] || 0) >= (PRIORITY[String(existing.status || 'active')] || 0)) {
+      if (!existing || (PRIORITY[st] ?? 0) >= (PRIORITY[String(existing.status || 'active')] ?? 0)) {
         byStudent.set(key, enr);
       }
     }
@@ -739,7 +810,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
 
   // Split enrollments into:
   // 1) Scheduled for selectedDate (or already has saved attendance record on selectedDate)
-  // 2) Excluded with exact reason ('weekday_mismatch' | 'not_started' | 'dropped' | 'out_of_class_bounds')
+  // 2) Excluded with exact reason ('weekday_mismatch' | 'not_started' | 'dropped' | 'ended' | 'out_of_class_bounds')
   // If class is upcoming, keep full roster visible in view-only mode
   const sessionEligibilityEvaluations = useMemo(() => {
     return allClassEnrollments.map(enr => {
@@ -800,7 +871,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     item => item.reason === 'not_started'
   ).length;
   const droppedExcludedStudentsCount = offScheduleStudents.filter(
-    item => item.reason === 'dropped'
+    item => item.reason === 'dropped' || item.reason === 'ended'
   ).length;
 
   const enrolledStudents = classEnrollments
@@ -1488,6 +1559,258 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     existingAttendance,
   ]);
 
+  // Build proposed student & primary teacher records for live preview and saving
+  const proposedSessionRecords = useMemo(() => {
+    if (!currentClass) {
+      return {
+        nextStudentRecords: [] as AttendanceRecord[],
+        nextPrimaryTeacherRecord: null as TeacherAttendanceRecord | null,
+      };
+    }
+
+    const sessionIdForSave = currentSession?.id || `ses_${currentClass.id}_${selectedDate.replace(/-/g, '')}`;
+    const sessionNumberForSave =
+      currentSession?.session_number ||
+      store.sessions.filter(s => s.class_id === currentClass.id).length + 1;
+
+    const nextStudentRecords: AttendanceRecord[] = enrolledStudents.map((s, idx) => {
+      const existingRec = existingAttendance.find(a => a.student_id === s.id);
+      return {
+        id: existingRec?.id || `att_${Date.now()}_${idx}`,
+        session_id: sessionIdForSave,
+        class_id: currentClass.id,
+        student_id: s.id,
+        session_date: selectedDate,
+        status: attendanceState[s.id]?.status || 'present',
+        note: attendanceState[s.id]?.note || '',
+        proof_url: attendanceState[s.id]?.proof_url,
+        proof_file_name: attendanceState[s.id]?.proof_file_name,
+        proof_base64: attendanceState[s.id]?.proof_base64,
+        uploaded_at: attendanceState[s.id]?.uploaded_at || new Date().toISOString(),
+        uploaded_by: attendanceState[s.id]?.uploaded_by || currentUser?.full_name || 'Giáo viên',
+      };
+    });
+
+    const hasPrimaryAssigned = Boolean(currentClass.primary_teacher_id);
+    const isPrimarySubstitute =
+      teacherMode === 'substitute' ||
+      (hasPrimaryAssigned && selectedTeacherId !== currentClass.primary_teacher_id && teacherMode !== 'absent');
+    const resolvedAssignedTeacherId = currentClass.primary_teacher_id || selectedTeacherId || '';
+    const actualPrimaryTeacherId =
+      teacherMode === 'absent' ? resolvedAssignedTeacherId : selectedTeacherId || resolvedAssignedTeacherId;
+
+    const resolvedStatus: TeacherAttendanceRecord['status'] =
+      teacherMode === 'absent'
+        ? 'absent_excused'
+        : teacherMode === 'late'
+        ? 'late'
+        : 'present';
+
+    const primaryCheckinMatch =
+      (store.teacherCheckins || []).find(
+        c =>
+          c.class_id === currentClass.id &&
+          c.session_date === selectedDate &&
+          c.teacher_id === actualPrimaryTeacherId
+      ) ||
+      (store.teacherCheckins || []).find(
+        c =>
+          c.class_id === currentClass.id &&
+          c.session_date === selectedDate &&
+          c.teacher_id === resolvedAssignedTeacherId
+      ) ||
+      null;
+
+    const existingSessionTeacherAtts = (store.teacherAttendance || []).filter(
+      ta => ta.class_id === currentClass.id && ta.session_date === selectedDate
+    );
+    const existingPrimaryAtt =
+      existingSessionTeacherAtts.find(ta => ta.assigned_teacher_id === currentClass.primary_teacher_id) ||
+      existingSessionTeacherAtts[0];
+
+    const recalcPrimaryPay = calculateTeacherSessionPayAtDate({
+      teacher: store.teachers.find(t => t.id === actualPrimaryTeacherId),
+      cls: currentClass,
+      sessionDate: selectedDate,
+      periodsCount: teacherMode === 'absent' ? 0 : teacherPeriodsCount,
+      isWeekendOverride: isWeekendSlot,
+      isAbsent: teacherMode === 'absent',
+      store,
+    });
+
+    const nextPrimaryTeacherRecord: TeacherAttendanceRecord | null = primaryTeacherSettled
+      ? null
+      : {
+          id: existingPrimaryAtt?.id || `tatt_${currentClass.id}_${selectedDate}`,
+          class_id: currentClass.id,
+          term_id: selectedTermId || currentClass.term_id,
+          campus_id: currentClass.campus_id,
+          session_date: selectedDate,
+          session_number: sessionNumberForSave,
+          periods_count: teacherMode === 'absent' ? 0 : teacherPeriodsCount,
+          assigned_teacher_id: resolvedAssignedTeacherId,
+          actual_teacher_id: actualPrimaryTeacherId,
+          is_substitute: isPrimarySubstitute,
+          status: resolvedStatus,
+          late_minutes: teacherMode === 'late' ? teacherLateMinutes : undefined,
+          check_in_time: teacherMode === 'absent' ? undefined : teacherCheckInTime,
+          check_in_id: teacherMode === 'absent' ? null : primaryCheckinMatch?.id || null,
+          check_in_method: teacherMode === 'absent' ? null : primaryCheckinMatch?.method || null,
+          check_in_at: teacherMode === 'absent' ? null : primaryCheckinMatch?.checked_in_at || null,
+          rate_per_period: recalcPrimaryPay.ratePerPeriod,
+          rate_applied: recalcPrimaryPay.sessionRate,
+          earned_amount: teacherMode === 'absent' ? 0 : recalcPrimaryPay.earnedAmount,
+          total_payout: teacherMode === 'absent' ? 0 : recalcPrimaryPay.earnedAmount,
+          verified_by: currentUser?.full_name || 'Ban Học Vụ',
+          notes:
+            teacherSessionNote.trim() ||
+            (isPrimarySubstitute
+              ? `${assignedTeacherObj?.name || 'GV phân công'} nghỉ phép, ${actualTeacherObj?.name || 'GV dạy thay'} dạy thay 1 buổi`
+              : teacherMode === 'late'
+              ? `Vào lớp lúc ${teacherCheckInTime} (muộn ${teacherLateMinutes} phút)`
+              : teacherMode === 'absent'
+              ? `Giáo viên ${assignedTeacherObj?.name || actualTeacherObj?.name || ''} vắng mặt buổi này (0 buổi - chờ bố trí học bù)`
+              : 'Giáo viên đứng lớp đúng giờ'),
+        };
+
+    return {
+      nextStudentRecords,
+      nextPrimaryTeacherRecord,
+    };
+  }, [
+    currentClass,
+    currentSession,
+    selectedDate,
+    store,
+    enrolledStudents,
+    existingAttendance,
+    attendanceState,
+    currentUser,
+    teacherMode,
+    selectedTeacherId,
+    teacherPeriodsCount,
+    isWeekendSlot,
+    primaryTeacherSettled,
+    selectedTermId,
+    teacherLateMinutes,
+    teacherCheckInTime,
+    teacherSessionNote,
+    assignedTeacherObj?.name,
+    actualTeacherObj?.name,
+  ]);
+
+  const backfillPreview = useMemo(() => {
+    if (!saveConfirmModalOpen || !currentClass) return null;
+    return previewAttendanceImpacts({
+      store,
+      classId: currentClass.id,
+      sessionDate: selectedDate,
+      nextStudentRecords: proposedSessionRecords.nextStudentRecords,
+      nextTeacherRecord: proposedSessionRecords.nextPrimaryTeacherRecord,
+      currentUser,
+      isEndedClass,
+      allowRedeemedCreditOverride,
+    });
+  }, [
+    saveConfirmModalOpen,
+    currentClass,
+    store,
+    selectedDate,
+    proposedSessionRecords,
+    currentUser,
+    isEndedClass,
+    allowRedeemedCreditOverride,
+  ]);
+
+  const handleConfirmReopenPayroll = () => {
+    if (!currentClass || currentUser?.role !== 'super_admin') return;
+    const cleanReason = reopenPayrollReason.trim();
+    if (cleanReason.length < 10) {
+      showToast('Vui lòng nhập lý do mở lại quyết toán (tối thiểu 10 ký tự)!', 'warning', {
+        title: 'Thiếu lý do mở lại quyết toán',
+      });
+      return;
+    }
+
+    const teacherId = existingPrimaryTeacherIdForLock;
+    const termId = selectedTermId || currentClass.term_id;
+    const editorName = currentUser.full_name || currentUser.username || 'Super Admin';
+    const nowIso = new Date().toISOString();
+
+    onUpdateStore(prev => {
+      const updatedSettlements = (prev.payrollSettlements || []).map(ps => {
+        if (!ps.is_settled || ps.teacher_id !== teacherId) return ps;
+        const matchTerm = ps.term_id === 'all' || !termId || ps.term_id === termId;
+        const matchClass = !ps.class_id || ps.class_id === 'all' || ps.class_id === currentClass.id;
+        const matchDate = !ps.settled_date || selectedDate <= ps.settled_date || Boolean(termId && ps.term_id === termId);
+        if (matchTerm && matchClass && matchDate) {
+          return {
+            ...ps,
+            is_settled: false,
+            notes: `${ps.notes ? `${ps.notes} | ` : ''}Mở lại bởi ${editorName}: ${cleanReason}`,
+          };
+        }
+        return ps;
+      });
+
+      const editLog: AttendanceEditLogRecord = {
+        id: `ael_reopen_${currentClass.id}_${selectedDate}_${Date.now()}`,
+        class_id: currentClass.id,
+        session_date: selectedDate,
+        student_id: null,
+        target: 'teacher',
+        old_value: {
+          is_settled: true,
+          teacher_id: teacherId,
+        },
+        new_value: {
+          is_settled: false,
+          teacher_id: teacherId,
+        },
+        reason: cleanReason,
+        class_ended: isEndedClass,
+        impact: {
+          action: 'PAYROLL_REOPEN',
+          teacher_id: teacherId,
+        },
+        edited_by_name: editorName,
+        created_at: nowIso,
+      };
+
+      const reopenAudit = createAuditRecord(
+        'PAYROLL_REOPEN',
+        'FINANCE',
+        `Mở lại quyết toán GV ngày ${formatDateVN(selectedDate)} - Lớp ${currentClass.name}`,
+        `Quản trị cấp cao ${editorName} mở lại quyết toán thù lao GV (${actualTeacherObj?.name || teacherId}) ngày ${formatDateVN(selectedDate)}. Lý do: ${cleanReason}`,
+        currentUser,
+        {
+          target_id: currentClass.id,
+          details: {
+            session_date: selectedDate,
+            teacher_id: teacherId,
+            reason: cleanReason,
+            status: 'success',
+          },
+        }
+      );
+
+      return {
+        ...prev,
+        payrollSettlements: updatedSettlements,
+        attendanceEditLogs: [...(prev.attendanceEditLogs || []), editLog],
+        auditLogs: [reopenAudit, ...(prev.auditLogs || [])],
+      };
+    });
+
+    setReopenPayrollModalOpen(false);
+    setReopenPayrollReason('');
+    showToast(
+      `Đã mở lại quyết toán thù lao GV ngày ${formatDateVN(selectedDate)}. Bạn có thể chỉnh sửa chấm công giáo viên.`,
+      'success',
+      { title: 'Đã mở lại quyết toán' }
+    );
+  };
+
   // Mở modal xác nhận (ghi đè nếu đã có phiên + tóm tắt tác động) trước khi lưu
   const handleSaveAttendance = () => {
     if (!currentClass) return;
@@ -1507,6 +1830,14 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       );
       return;
     }
+    if (!backfillAccess.canEdit) {
+      showToast(
+        backfillAccess.bannerMessage || 'Khóa học đã kết thúc và quá hạn nhập bù điểm danh.',
+        'warning',
+        { title: 'Chế độ chỉ xem' }
+      );
+      return;
+    }
     if (isFutureDate) {
       showToast(
         `RÀNG BUỘC THỜI GIAN: Ngày ${selectedDate} là ngày trong tương lai. Hệ thống chỉ cho phép điểm danh cho ngày hôm nay hoặc quá khứ!`,
@@ -1517,7 +1848,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     }
 
     // Nếu đã có bản ghi check-in và super_admin sửa giờ vào hoặc số phút trễ / trạng thái, bắt buộc nhập lý do
-    if (matchedPrimaryCheckin && currentUser?.role === 'super_admin') {
+    if (!primaryTeacherSettled && matchedPrimaryCheckin && currentUser?.role === 'super_admin') {
       const origTime = formatCheckinVietnamHhMm(matchedPrimaryCheckin.checked_in_at);
       const origLate = Number(matchedPrimaryCheckin.late_minutes || 0);
       const origMode = matchedPrimaryCheckin.status === 'late' || origLate > 0 ? 'late' : 'present';
@@ -1535,7 +1866,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       }
     }
 
-    if (!selectedTeacherId && (teacherMode !== 'absent' || !currentClass.primary_teacher_id)) {
+    if (!primaryTeacherSettled && !selectedTeacherId && (teacherMode !== 'absent' || !currentClass.primary_teacher_id)) {
       showToast(
         'Lớp học chưa có giáo viên phân công mặc định. Vui lòng chọn giáo viên đứng lớp buổi này trước khi lưu điểm danh!',
         'warning',
@@ -1544,6 +1875,8 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       return;
     }
 
+    setAllowRedeemedCreditOverride(false);
+    setEditReasonInput('');
     setSaveConfirmModalOpen(true);
   };
 
@@ -1552,69 +1885,57 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
     if (
       !currentClass ||
       isAttendanceLocked ||
-      (!selectedTeacherId && (teacherMode !== 'absent' || !currentClass.primary_teacher_id))
+      (!primaryTeacherSettled && !selectedTeacherId && (teacherMode !== 'absent' || !currentClass.primary_teacher_id))
     ) {
       return;
     }
+
+    const preview =
+      backfillPreview ||
+      previewAttendanceImpacts({
+        store,
+        classId: currentClass.id,
+        sessionDate: selectedDate,
+        nextStudentRecords: proposedSessionRecords.nextStudentRecords,
+        nextTeacherRecord: proposedSessionRecords.nextPrimaryTeacherRecord,
+        currentUser,
+        isEndedClass,
+        allowRedeemedCreditOverride,
+      });
+
+    if (preview.requiresReason && editReasonInput.trim().length < 10) {
+      showToast('Vui lòng nhập lý do chỉnh sửa dữ liệu khóa đã kết thúc (ít nhất 10 ký tự).', 'warning', {
+        title: 'Thiếu lý do chỉnh sửa',
+      });
+      return;
+    }
+
+    if (preview.hasRedeemedWarningBlocking) {
+      showToast(
+        'Có phiếu bảo lưu đã cấn trừ vào hóa đơn khóa sau. Cần Quản trị cấp cao xác nhận ghi đè.',
+        'error',
+        { title: 'Cần xác nhận Quản trị cấp cao' }
+      );
+      return;
+    }
+
     setSaveConfirmModalOpen(false);
     void handleSaveDutyStaff(true);
 
     onUpdateStore(prev => {
-      // 1. Session record
-      const sessionNumber = prev.sessions.filter(s => s.class_id === currentClass.id).length + 1;
-      const updatedSessions = prev.sessions.filter(
-        s => !(s.class_id === currentClass.id && s.session_date === selectedDate)
-      );
-
-      const hasPrimaryAssigned = Boolean(currentClass.primary_teacher_id);
-      const isPrimarySubstitute =
-        teacherMode === 'substitute' ||
-        (hasPrimaryAssigned && selectedTeacherId !== currentClass.primary_teacher_id && teacherMode !== 'absent');
-
-      const newSession: ClassSession = {
-        id: currentSession?.id || `ses_${Date.now()}`,
-        class_id: currentClass.id,
-        term_id: selectedTermId || currentClass.term_id,
-        session_date: selectedDate,
-        session_number: currentSession?.session_number || sessionNumber,
-        actual_teacher_id:
-          teacherMode === 'absent'
-            ? currentClass.primary_teacher_id || selectedTeacherId || ''
-            : selectedTeacherId,
-        is_substitute: isPrimarySubstitute,
-        snacks_allocated: totalRoyalCount,
-        snacks_consumed: liveConsumed,
-        snacks_returned: liveReturned,
-        status: 'completed',
-      };
-      updatedSessions.push(newSession);
-
-      // 2. Attendance records with guaranteed Base64 & URL permanence
+      const sessionNumber =
+        currentSession?.session_number ||
+        prev.sessions.filter(s => s.class_id === currentClass.id).length + 1;
+      const newRecords = proposedSessionRecords.nextStudentRecords;
       const remainingAttendance = prev.attendance.filter(
         a => !(a.class_id === currentClass.id && a.session_date === selectedDate)
       );
+      const finalAttendanceForPromo = [...remainingAttendance, ...newRecords];
 
-      const newRecords: AttendanceRecord[] = enrolledStudents.map((s, idx) => ({
-        id: `att_${Date.now()}_${idx}`,
-        session_id: newSession.id,
-        class_id: currentClass.id,
-        student_id: s.id,
-        session_date: selectedDate,
-        status: attendanceState[s.id]?.status || 'present',
-        note: attendanceState[s.id]?.note || '',
-        proof_url: attendanceState[s.id]?.proof_url,
-        proof_file_name: attendanceState[s.id]?.proof_file_name,
-        proof_base64: attendanceState[s.id]?.proof_base64,
-        uploaded_at: attendanceState[s.id]?.uploaded_at || new Date().toISOString(),
-        uploaded_by: attendanceState[s.id]?.uploaded_by || currentUser?.full_name || 'Giáo viên',
-      }));
-
-      const finalAttendance = [...remainingAttendance, ...newRecords];
-
-      // 3. Consecutive Absence Check (>= 3 excused absences)
+      // 1. Consecutive Absence Check Notification (>= 3 excused absences)
       const newNotifications = [...prev.notifications];
       enrolledStudents.forEach(s => {
-        const studentHistory = finalAttendance
+        const studentHistory = finalAttendanceForPromo
           .filter(a => a.student_id === s.id && a.class_id === currentClass.id)
           .sort((a, b) => a.session_date.localeCompare(b.session_date));
 
@@ -1648,7 +1969,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
         }
       });
 
-      // 4. Trial Session Policy: Track Session 1 & Auto-promote to Active upon attending Session 2
+      // 2. Trial Session Policy: Track Session 1 & Auto-promote to Active upon attending Session 2
       let updatedEnrollments = [...prev.enrollments];
       let updatedInvoices = [...prev.invoices];
       const newlyPromoted: string[] = [];
@@ -1660,7 +1981,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
           const priorPresentRecords = prev.attendance.filter(
             a => a.student_id === s.id && a.class_id === currentClass.id && a.session_date !== selectedDate && a.status === 'present'
           );
-          const totalPresentInClass = finalAttendance.filter(
+          const totalPresentInClass = finalAttendanceForPromo.filter(
             a => a.student_id === s.id && a.class_id === currentClass.id && a.status === 'present'
           ).length;
 
@@ -1671,7 +1992,6 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               Boolean(enr.trial_attended && enr.trial_session_date && enr.trial_session_date !== selectedDate);
 
             if (hasCompletedFirstTrialSession) {
-              // Kịch bản 1: Học tiếp tục buổi thứ 2 -> Tự động chuyển sang Chính thức (Active) & kích hoạt hóa đơn toàn khóa
               updatedEnrollments = updatedEnrollments.map(e =>
                 e.id === enr.id
                   ? {
@@ -1717,7 +2037,6 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               });
               newlyPromoted.push(s.name);
             } else {
-              // Ghi nhận đã tham gia buổi học thử đầu tiên (Buổi 1)
               updatedEnrollments = updatedEnrollments.map(e =>
                 e.id === enr.id
                   ? {
@@ -1732,13 +2051,16 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
         }
       });
 
-      // Đồng bộ lại công nợ / trạng thái thanh toán cho tất cả hóa đơn thuộc lớp hiện tại
+      // Đồng bộ lại công nợ cho các hóa đơn không ở trạng thái paid / cancelled thuộc lớp hiện tại
       updatedInvoices = updatedInvoices.map(inv => {
-        if (inv.class_id !== currentClass.id || inv.payment_status === 'cancelled') return inv;
+        if (inv.class_id !== currentClass.id || inv.payment_status === 'cancelled' || inv.payment_status === 'paid') {
+          return inv;
+        }
         const netPayable = Math.max(
           0,
           Number(inv.gross_amount || 0) -
             Number(inv.credit_deducted || 0) -
+            Number(inv.prepaid_deducted || 0) -
             Number(inv.discount_amount || 0)
         );
         const paid = Math.max(0, Number(inv.paid_amount || 0));
@@ -1765,103 +2087,47 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
         };
       });
 
-      // 5. Audit Logging for attendance save, proofs & historical ended-class diffs
-      const prevSessionAttendance = prev.attendance.filter(
-        a => a.class_id === currentClass.id && a.session_date === selectedDate
-      );
-      const newAuditLogs = [...(prev.auditLogs || [])];
+      // 3. Apply backfill & recalculations (attendance, primary teacher work session, snacks, credits, invoices, attendance_edit_log)
+      const isTeacherAccountSaving = currentUser?.role === 'teacher';
+      const intermediateStore: AppStore = {
+        ...prev,
+        enrollments: isTeacherAccountSaving ? prev.enrollments : updatedEnrollments,
+        invoices: isTeacherAccountSaving ? prev.invoices : updatedInvoices,
+        notifications: isTeacherAccountSaving ? prev.notifications : newNotifications,
+      };
 
-      // 1B. TeacherAttendanceRecord persistence (Chấm công giáo viên buổi học cho 1 - 4 GV)
+      const afterBackfill = applyAttendanceBackfillAndRecalculate({
+        store: intermediateStore,
+        preview,
+        nextStudentRecords: newRecords,
+        reasonInput: editReasonInput,
+        currentUser,
+        sessionNumber,
+        recordedByRole: currentUser?.role,
+      });
+
+      // 4. Secondary teachers (chỉ cập nhật những GV phụ chưa quyết toán ở đúng ngày selectedDate)
       const existingSessionTeacherAtts = (prev.teacherAttendance || []).filter(
         ta => ta.class_id === currentClass.id && ta.session_date === selectedDate
       );
-      const existingPrimaryAtt =
-        existingSessionTeacherAtts.find(ta => ta.assigned_teacher_id === currentClass.primary_teacher_id) ||
-        existingSessionTeacherAtts[0];
-      const remainingTeacherAttendance = (prev.teacherAttendance || []).filter(
-        ta => !(ta.class_id === currentClass.id && ta.session_date === selectedDate)
-      );
-
-      const resolvedStatus: TeacherAttendanceRecord['status'] =
-        teacherMode === 'absent'
-          ? 'absent_excused'
-          : teacherMode === 'late'
-          ? 'late'
-          : 'present';
-
-      const resolvedAssignedTeacherId =
-        currentClass.primary_teacher_id || selectedTeacherId || '';
-      const actualPrimaryTeacherId =
-        teacherMode === 'absent' ? resolvedAssignedTeacherId : selectedTeacherId;
-      const primaryCheckinMatch =
-        (prev.teacherCheckins || []).find(
-          c =>
-            c.class_id === currentClass.id &&
-            c.session_date === selectedDate &&
-            c.teacher_id === actualPrimaryTeacherId
-        ) ||
-        (prev.teacherCheckins || []).find(
-          c =>
-            c.class_id === currentClass.id &&
-            c.session_date === selectedDate &&
-            c.teacher_id === resolvedAssignedTeacherId
-        ) ||
-        null;
-
-      const storeWithUpdatedEnrollments: AppStore = {
-        ...prev,
-        sessions: updatedSessions,
-        attendance: finalAttendance,
-        enrollments: updatedEnrollments,
-        invoices: updatedInvoices,
-      };
-      const recalcPrimaryPay = calculateTeacherSessionPayAtDate({
-        teacher: store.teachers.find(t => t.id === actualPrimaryTeacherId),
-        cls: currentClass,
-        sessionDate: selectedDate,
-        periodsCount: teacherMode === 'absent' ? 0 : teacherPeriodsCount,
-        isWeekendOverride: isWeekendSlot,
-        isAbsent: teacherMode === 'absent',
-        store: storeWithUpdatedEnrollments,
-      });
-
-      const newTeacherAttendanceRecord: TeacherAttendanceRecord = {
-        id: existingPrimaryAtt?.id || `tatt_${currentClass.id}_${selectedDate}`,
-        class_id: currentClass.id,
-        term_id: selectedTermId || currentClass.term_id,
-        campus_id: currentClass.campus_id,
-        session_date: selectedDate,
-        session_number: newSession.session_number,
-        periods_count: teacherMode === 'absent' ? 0 : teacherPeriodsCount,
-        assigned_teacher_id: resolvedAssignedTeacherId,
-        actual_teacher_id: actualPrimaryTeacherId,
-        is_substitute: isPrimarySubstitute,
-        status: resolvedStatus,
-        late_minutes: teacherMode === 'late' ? teacherLateMinutes : undefined,
-        check_in_time: teacherMode === 'absent' ? undefined : teacherCheckInTime,
-        check_in_id: teacherMode === 'absent' ? null : primaryCheckinMatch?.id || null,
-        check_in_method: teacherMode === 'absent' ? null : primaryCheckinMatch?.method || null,
-        check_in_at: teacherMode === 'absent' ? null : primaryCheckinMatch?.checked_in_at || null,
-        rate_per_period: recalcPrimaryPay.ratePerPeriod,
-        rate_applied: recalcPrimaryPay.sessionRate,
-        earned_amount: teacherMode === 'absent' ? 0 : recalcPrimaryPay.earnedAmount,
-        total_payout: teacherMode === 'absent' ? 0 : recalcPrimaryPay.earnedAmount,
-        verified_by: currentUser?.full_name || 'Ban Học Vụ',
-        notes:
-          teacherSessionNote.trim() ||
-          (isPrimarySubstitute
-            ? `${assignedTeacherObj?.name || 'GV phân công'} nghỉ phép, ${actualTeacherObj?.name || 'GV dạy thay'} dạy thay 1 buổi`
-            : teacherMode === 'late'
-            ? `Vào lớp lúc ${teacherCheckInTime} (muộn ${teacherLateMinutes} phút)`
-            : teacherMode === 'absent'
-            ? `Giáo viên ${assignedTeacherObj?.name || actualTeacherObj?.name || ''} vắng mặt buổi này (0 buổi - chờ bố trí học bù)`
-            : 'Giáo viên đứng lớp đúng giờ'),
-      };
-
-      const secondaryAttendanceRecords: TeacherAttendanceRecord[] = secondaryTeachersLiveList.map(secItem => {
+      const secondaryAttendanceRecords: TeacherAttendanceRecord[] = [];
+      secondaryTeachersLiveList.forEach(secItem => {
+        const secActualId =
+          secItem.state.mode === 'absent' ? secItem.assignedTeacherId : secItem.state.actualTeacherId;
+        const isSecSettled = isSessionSettledForTeacher(
+          secActualId,
+          selectedDate,
+          selectedTermId || currentClass.term_id,
+          currentClass.id,
+          prev
+        );
         const existingSecAtt = existingSessionTeacherAtts.find(
           ta => ta.assigned_teacher_id === secItem.assignedTeacherId
         );
+        if (isSecSettled) {
+          if (existingSecAtt) secondaryAttendanceRecords.push(existingSecAtt);
+          return;
+        }
         const secStatus: TeacherAttendanceRecord['status'] =
           secItem.state.mode === 'absent'
             ? 'absent_excused'
@@ -1871,8 +2137,6 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
         const isSub =
           secItem.state.mode === 'substitute' ||
           (secItem.state.actualTeacherId !== secItem.assignedTeacherId && secItem.state.mode !== 'absent');
-        const secActualId =
-          secItem.state.mode === 'absent' ? secItem.assignedTeacherId : secItem.state.actualTeacherId;
         const secCheckinMatch =
           (prev.teacherCheckins || []).find(
             c =>
@@ -1880,13 +2144,13 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               c.session_date === selectedDate &&
               c.teacher_id === secActualId
           ) || null;
-        return {
+        secondaryAttendanceRecords.push({
           id: existingSecAtt?.id || `tatt_${currentClass.id}_${selectedDate}_${secItem.assignedTeacherId}`,
           class_id: currentClass.id,
           term_id: selectedTermId || currentClass.term_id,
           campus_id: currentClass.campus_id,
           session_date: selectedDate,
-          session_number: newSession.session_number,
+          session_number: sessionNumber,
           periods_count: secItem.state.mode === 'absent' ? 0 : secItem.state.periodsCount,
           assigned_teacher_id: secItem.assignedTeacherId,
           actual_teacher_id: secActualId,
@@ -1908,246 +2172,70 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               : secItem.state.mode === 'absent'
               ? `GV phụ ${secItem.assignedTeacherObj?.name || ''} vắng mặt (0 tiết)`
               : `Giáo viên phụ / Trợ giảng ${secItem.index} đứng lớp`),
-        };
+        });
       });
 
-      const rawFinalTeacherAttendance = [
-        ...remainingTeacherAttendance,
-        newTeacherAttendanceRecord,
+      const secAssignedIds = new Set(secondaryTeachersLiveList.map(s => s.assignedTeacherId));
+      const mergedTeacherAttendance = [
+        ...(afterBackfill.teacherAttendance || []).filter(
+          ta =>
+            !(
+              ta.class_id === currentClass.id &&
+              ta.session_date === selectedDate &&
+              secAssignedIds.has(ta.assigned_teacher_id)
+            )
+        ),
         ...secondaryAttendanceRecords,
       ];
 
-      // Tính lại thù lao tất cả các buổi chưa quyết toán của lớp (đặc biệt khi enrollment đổi sang active hoặc sửa lớp đã kết thúc)
-      const finalTeacherAttendance = rawFinalTeacherAttendance.map(rec => {
-        if (rec.class_id !== currentClass.id) return rec;
-        if (
-          isSessionSettledForTeacher(
-            rec.actual_teacher_id,
-            rec.session_date,
-            rec.term_id,
-            rec.class_id,
-            storeWithUpdatedEnrollments
-          )
-        ) {
-          return rec;
-        }
-        const isRecAbsent =
-          rec.status === 'absent_excused' ||
-          rec.status === 'absent_unexcused' ||
-          rec.periods_count === 0;
-        const recTeacher = prev.teachers.find(t => t.id === (rec.actual_teacher_id || rec.assigned_teacher_id));
-        const recCalc = calculateTeacherSessionPayAtDate({
-          teacher: recTeacher,
-          cls: currentClass,
-          sessionDate: rec.session_date,
-          periodsCount: rec.periods_count || 2,
-          isAbsent: isRecAbsent,
-          store: storeWithUpdatedEnrollments,
-        });
-        return {
-          ...rec,
-          rate_per_period: recCalc.ratePerPeriod,
-          rate_applied: recCalc.sessionRate,
-          earned_amount: isRecAbsent ? 0 : recCalc.earnedAmount,
-          total_payout: isRecAbsent ? 0 : recCalc.earnedAmount,
-        };
-      });
-
-      // Tính toán diff cũ -> mới để lưu audit_logs chi tiết khi chỉnh sửa lớp đã kết thúc
-      const formatStatusVi = (st?: string) =>
-        st === 'present'
-          ? 'Có mặt'
-          : st === 'absent_excused'
-          ? 'Vắng CP'
-          : st === 'absent_unexcused'
-          ? 'Vắng KP'
-          : 'Chưa ĐD';
-      const formatTeacherModeVi = (rec?: TeacherAttendanceRecord) => {
-        if (!rec) return 'Chưa chấm công';
-        if (rec.is_substitute) return 'Dạy thay';
-        if (rec.status === 'late') return 'Đi muộn';
-        if (rec.status === 'absent_excused' || rec.status === 'absent_unexcused') return 'Vắng mặt';
-        return 'Đúng giờ';
-      };
-
-      const studentChanges = enrolledStudents
-        .map(s => {
-          const oldRec = prevSessionAttendance.find(a => a.student_id === s.id);
-          const newRec = newRecords.find(a => a.student_id === s.id);
-          const oldSt = oldRec?.status || 'none';
-          const newSt = newRec?.status || 'present';
-          const oldNote = oldRec?.note || '';
-          const newNote = newRec?.note || '';
-          if (oldSt === newSt && oldNote === newNote) return null;
-          return {
-            student_id: s.id,
-            student_code: s.code,
-            student_name: s.name,
-            old_status: oldSt,
-            new_status: newSt,
-            old_note: oldNote,
-            new_note: newNote,
-            summary: `${s.name} (${s.code}): ${formatStatusVi(oldRec?.status)} -> ${formatStatusVi(newSt)}${oldNote !== newNote ? ` [Ghi chú: "${oldNote}" -> "${newNote}"]` : ''}`,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-      const nextTeacherRecordsForSession = [newTeacherAttendanceRecord, ...secondaryAttendanceRecords];
-      const teacherChanges = nextTeacherRecordsForSession
-        .map(newT => {
-          const oldT = existingSessionTeacherAtts.find(
-            ta => ta.assigned_teacher_id === newT.assigned_teacher_id
-          );
-          const oldActualName =
-            prev.teachers.find(t => t.id === oldT?.actual_teacher_id)?.name || oldT?.actual_teacher_id || 'Chưa có';
-          const newActualName =
-            prev.teachers.find(t => t.id === newT.actual_teacher_id)?.name || newT.actual_teacher_id;
-          const oldModeLabel = formatTeacherModeVi(oldT);
-          const newModeLabel = formatTeacherModeVi(newT);
-          const changed =
-            !oldT ||
-            oldT.status !== newT.status ||
-            oldT.actual_teacher_id !== newT.actual_teacher_id ||
-            oldT.is_substitute !== newT.is_substitute ||
-            oldT.periods_count !== newT.periods_count ||
-            (oldT.check_in_time || '') !== (newT.check_in_time || '') ||
-            (oldT.notes || '') !== (newT.notes || '');
-          if (!changed) return null;
-          return {
-            assigned_teacher_id: newT.assigned_teacher_id,
-            old_status: oldT?.status || 'none',
-            new_status: newT.status,
-            old_actual_teacher_id: oldT?.actual_teacher_id || null,
-            new_actual_teacher_id: newT.actual_teacher_id,
-            old_periods_count: oldT?.periods_count ?? null,
-            new_periods_count: newT.periods_count,
-            old_check_in_time: oldT?.check_in_time || null,
-            new_check_in_time: newT.check_in_time || null,
-            summary: `GV ${newActualName}: ${oldModeLabel} (${oldActualName}, ${oldT?.periods_count ?? 0} tiết) -> ${newModeLabel} (${newActualName}, ${newT.periods_count} tiết)`,
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-      const changeSummaryText = [
-        ...studentChanges.map(c => c.summary),
-        ...teacherChanges.map(c => c.summary),
-      ]
-        .slice(0, 6)
-        .join('; ');
-
-      const attendanceLog = createAuditRecord(
-        'ATTENDANCE_SAVE',
-        'ACADEMIC',
-        `Sổ Điểm danh Lớp ${currentClass.name}`,
-        isEndedClass
-          ? `[Sửa lịch sử lớp đã kết thúc] Lưu điểm danh ngày ${selectedDate} lớp ${currentClass.name} (Có mặt: ${enrolledStudents.filter(s => attendanceState[s.id]?.status === 'present').length}, Vắng CP: ${liveReturned}, Suất bánh sữa hoàn: ${liveReturned})${changeSummaryText ? ` | Thay đổi: ${changeSummaryText}` : ''}`
-          : `Lưu điểm danh ngày ${selectedDate} lớp ${currentClass.name} (Có mặt: ${enrolledStudents.filter(s => attendanceState[s.id]?.status === 'present').length}, Vắng CP: ${liveReturned}, Suất bánh sữa hoàn: ${liveReturned}${newlyPromoted.length > 0 ? `, Tự động lên chính thức: ${newlyPromoted.join(', ')}` : ''})`,
-        currentUser,
-        {
-          target_id: currentClass.code || currentClass.id,
-          details: {
-            session_date: selectedDate,
-            class_id: currentClass.id,
-            class_name: currentClass.name,
-            is_ended_class_edit: isEndedClass,
-            snacks_allocated: totalRoyalCount,
-            snacks_consumed: liveConsumed,
-            snacks_returned: liveReturned,
-            newly_promoted_trials: newlyPromoted,
-            student_changes: studentChanges,
-            teacher_changes: teacherChanges,
-            ...(isEndedClass
-              ? {
-                  before: {
-                    attendance: prevSessionAttendance.map(a => ({
-                      student_id: a.student_id,
-                      status: a.status,
-                      note: a.note || '',
-                    })),
-                    teacher_attendance: existingSessionTeacherAtts.map(t => ({
-                      assigned_teacher_id: t.assigned_teacher_id,
-                      actual_teacher_id: t.actual_teacher_id,
-                      status: t.status,
-                      is_substitute: t.is_substitute,
-                      periods_count: t.periods_count,
-                      check_in_time: t.check_in_time || '',
-                      notes: t.notes || '',
-                    })),
-                  },
-                  after: {
-                    attendance: newRecords.map(a => ({
-                      student_id: a.student_id,
-                      status: a.status,
-                      note: a.note || '',
-                    })),
-                    teacher_attendance: nextTeacherRecordsForSession.map(t => ({
-                      assigned_teacher_id: t.assigned_teacher_id,
-                      actual_teacher_id: t.actual_teacher_id,
-                      status: t.status,
-                      is_substitute: t.is_substitute,
-                      periods_count: t.periods_count,
-                      check_in_time: t.check_in_time || '',
-                      notes: t.notes || '',
-                    })),
-                  },
-                }
-              : {}),
-            status: 'success',
-          },
-        }
-      );
-      newAuditLogs.unshift(attendanceLog);
-
-      // Explicit audit log for excused absences with Drive proof
+      // 5. Proof audit log if Drive proofs were attached
+      const proofAuditLogs = [...afterBackfill.auditLogs];
       enrolledStudents.forEach(s => {
         const rec = attendanceState[s.id];
         if (rec?.status === 'absent_excused' && rec.proof_url) {
-          newAuditLogs.unshift(createAuditRecord(
-            'ATTENDANCE_SAVE',
-            'ACADEMIC',
-            `Học sinh ${s.name} (${s.code})`,
-            `Ghi nhận vắng có phép kèm minh chứng Drive cho học sinh ${s.name} ngày ${selectedDate}`,
-            currentUser,
-            {
-              details: {
-                proof_url: rec.proof_url,
-                proof_file_name: rec.proof_file_name,
-                note: rec.note,
-                session_date: selectedDate,
-                class_id: currentClass.id,
+          proofAuditLogs.unshift(
+            createAuditRecord(
+              'ATTENDANCE_SAVE',
+              'ACADEMIC',
+              `Học sinh ${s.name} (${s.code})`,
+              `Ghi nhận vắng có phép kèm minh chứng Drive cho học sinh ${s.name} ngày ${selectedDate}`,
+              currentUser,
+              {
+                details: {
+                  proof_url: rec.proof_url,
+                  proof_file_name: rec.proof_file_name,
+                  note: rec.note,
+                  session_date: selectedDate,
+                  class_id: currentClass.id,
+                },
               }
-            }
-          ));
+            )
+          );
         }
       });
 
-      const isTeacherAccountSaving = currentUser?.role === 'teacher';
-
       return {
-        ...prev,
-        sessions: updatedSessions,
-        teacherAttendance: finalTeacherAttendance,
-        attendance: finalAttendance,
-        // Khi người lưu có role = 'teacher', chỉ ghi attendance_records & teacher_work_sessions,
-        // bỏ qua phần tự động sửa hóa đơn, ghi danh và thông báo để không bị RLS chặn.
-        enrollments: isTeacherAccountSaving ? prev.enrollments : updatedEnrollments,
-        invoices: isTeacherAccountSaving ? prev.invoices : updatedInvoices,
-        notifications: isTeacherAccountSaving ? prev.notifications : newNotifications,
-        auditLogs: newAuditLogs,
+        ...afterBackfill,
+        teacherAttendance: mergedTeacherAttendance,
+        makeupCredits: isTeacherAccountSaving ? prev.makeupCredits : afterBackfill.makeupCredits,
+        invoices: isTeacherAccountSaving ? prev.invoices : afterBackfill.invoices,
+        auditLogs: proofAuditLogs,
       };
     });
 
     setIsDirty(false);
+    setEditReasonInput('');
+    setAllowRedeemedCreditOverride(false);
 
     if (currentUser?.role === 'teacher') {
       showToast(
-        `Đã lưu điểm danh ngày ${selectedDate} (${saveImpactSummary.presentCount} HS có mặt, ${saveImpactSummary.excusedCount} HS vắng CP). Phần hóa đơn và ghi danh do văn phòng cập nhật.`,
+        `Đã lưu điểm danh ngày ${formatDateVN(selectedDate)} (${saveImpactSummary.presentCount} HS có mặt, ${saveImpactSummary.excusedCount} HS vắng CP). Phần hóa đơn và ghi danh do văn phòng cập nhật.`,
         'success',
         { title: 'Lưu điểm danh & Chấm công GV thành công' }
       );
     } else {
       showToast(
-        `Đã lưu điểm danh ngày ${selectedDate}: Có mặt ${saveImpactSummary.presentCount} HS, Vắng CP ${saveImpactSummary.excusedCount} HS, Vắng KP ${saveImpactSummary.unexcusedCount} HS | Ghi danh đổi trạng thái: ${saveImpactSummary.enrollmentsChangedCount} | Hóa đơn ảnh hưởng: ${saveImpactSummary.affectedInvoicesCount} | Chấm công GV (${actualTeacherObj?.name || 'GV'}): ${teacherMode === 'absent' ? 'Vắng mặt (0 tiết)' : `${teacherPeriodsCount} tiết`} | Bánh sữa: Tiêu thụ ${liveConsumed}/${totalRoyalCount} suất, Hoàn trả bếp ${liveReturned} suất!`,
+        `Đã lưu điểm danh ngày ${formatDateVN(selectedDate)}: Có mặt ${saveImpactSummary.presentCount} HS, Vắng CP ${saveImpactSummary.excusedCount} HS, Vắng KP ${saveImpactSummary.unexcusedCount} HS | Bảo lưu thay đổi: ${preview.creditImpacts.length} | Hóa đơn ảnh hưởng: ${preview.invoiceImpacts.length + saveImpactSummary.affectedInvoicesCount} | Bánh sữa: Tiêu thụ ${liveConsumed}/${totalRoyalCount} suất, Hoàn ${liveReturned} suất!`,
         'success',
         { title: 'Lưu điểm danh & Chấm công GV thành công' }
       );
@@ -2431,8 +2519,10 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                   ? `Ngày ${formatDateVN(selectedDate)} nằm ngoài thời gian khóa học`
                   : isFutureDate
                   ? 'Không thể lưu điểm danh cho ngày trong tương lai'
+                  : !backfillAccess.canEdit
+                  ? backfillAccess.bannerMessage || 'Quá hạn nhập bù điểm danh (chế độ chỉ xem)'
                   : isEndedClass
-                  ? 'Lưu chỉnh sửa điểm danh lịch sử'
+                  ? 'Lưu nhập bù / chỉnh sửa điểm danh khóa cũ'
                   : 'Lưu dữ liệu điểm danh'
               }
               className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all ${
@@ -2451,6 +2541,8 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                   ? 'Ngoài Thời Gian Khóa'
                   : isFutureDate
                   ? 'Bị Khóa (Ngày Tương Lai)'
+                  : !backfillAccess.canEdit
+                  ? 'Chỉ Xem (Quá Hạn Nhập Bù)'
                   : 'Lưu Buổi Điểm Danh'}
               </span>
             </button>
@@ -2593,6 +2685,25 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                           GV Đứng lớp: <strong>{actualTeacherObj.name}</strong>
                         </span>
                       )}
+                      {primaryTeacherSettled && (
+                        <span className="px-2.5 py-0.5 rounded-lg bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[11px] font-extrabold inline-flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-rose-400" />
+                          <span>Đã quyết toán lương — Khóa sửa chấm công GV</span>
+                        </span>
+                      )}
+                      {primaryTeacherSettled && currentUser?.role === 'super_admin' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReopenPayrollReason('');
+                            setReopenPayrollModalOpen(true);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 transition-colors"
+                        >
+                          <Unlock className="w-3 h-3" />
+                          <span>Mở lại quyết toán</span>
+                        </button>
+                      )}
                       {matchedPrimaryCheckin ? (
                         <span className="px-2.5 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[11px] font-extrabold inline-flex items-center gap-1.5">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
@@ -2628,7 +2739,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                 <div className="lg:col-span-7 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={isAttendanceLocked || isCheckinLockedForUser}
+                    disabled={isTeacherInputsLocked || isCheckinLockedForUser}
                     onClick={() => {
                       setTeacherMode('present');
                       setSelectedTeacherId(prev => currentClass.primary_teacher_id || prev || '');
@@ -2651,7 +2762,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={isAttendanceLocked || isCheckinLockedForUser}
+                    disabled={isTeacherInputsLocked || isCheckinLockedForUser}
                     onClick={() => {
                       setTeacherMode('late');
                       setSelectedTeacherId(prev => currentClass.primary_teacher_id || prev || '');
@@ -2674,7 +2785,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={isAttendanceLocked}
+                    disabled={isTeacherInputsLocked}
                     onClick={() => {
                       setTeacherMode('substitute');
                       setIsSubstitute(true);
@@ -2700,7 +2811,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={isAttendanceLocked}
+                    disabled={isTeacherInputsLocked}
                     onClick={() => {
                       setTeacherMode('absent');
                       setSelectedTeacherId(prev => currentClass.primary_teacher_id || prev || '');
@@ -2724,12 +2835,12 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                     <span className="text-[11px] text-slate-400 font-semibold">Số tiết dạy:</span>
                     <select
                       value={teacherMode === 'absent' ? 0 : teacherPeriodsCount}
-                      disabled={isAttendanceLocked || teacherMode === 'absent'}
+                      disabled={isTeacherInputsLocked || teacherMode === 'absent'}
                       onChange={(e) => {
                         setTeacherPeriodsCount(Number(e.target.value));
                         setIsDirty(true);
                       }}
-                      className="bg-slate-950 text-amber-400 font-mono font-extrabold text-xs px-2 py-0.5 rounded border border-slate-700 focus:outline-none"
+                      className="bg-slate-950 text-amber-400 font-mono font-extrabold text-xs px-2 py-0.5 rounded border border-slate-700 focus:outline-none disabled:opacity-60"
                     >
                       {teacherMode === 'absent' ? (
                         <option value={0}>0 tiết (Vắng)</option>
@@ -2760,7 +2871,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                       <input
                         type="time"
                         value={teacherCheckInTime}
-                        disabled={isAttendanceLocked || isCheckinLockedForUser}
+                        disabled={isTeacherInputsLocked || isCheckinLockedForUser}
                         onChange={(e) => {
                           setTeacherCheckInTime(e.target.value);
                           setIsDirty(true);
@@ -2792,7 +2903,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                     </div>
                     <select
                       value={selectedTeacherId}
-                      disabled={isAttendanceLocked}
+                      disabled={isTeacherInputsLocked}
                       onChange={(e) => {
                         setSelectedTeacherId(e.target.value);
                         setIsSubstitute(false);
@@ -2825,7 +2936,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                     </div>
                     <select
                       value={selectedTeacherId}
-                      disabled={isAttendanceLocked}
+                      disabled={isTeacherInputsLocked}
                       onChange={(e) => {
                         setSelectedTeacherId(e.target.value);
                         setIsSubstitute(
@@ -2879,7 +2990,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                         min={1}
                         max={90}
                         value={teacherLateMinutes}
-                        disabled={isAttendanceLocked || isCheckinLockedForUser}
+                        disabled={isTeacherInputsLocked || isCheckinLockedForUser}
                         onChange={(e) => {
                           setTeacherLateMinutes(Math.max(1, Number(e.target.value)));
                           setIsDirty(true);
@@ -2904,7 +3015,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                   <input
                     type="text"
                     value={teacherSessionNote}
-                    disabled={isAttendanceLocked}
+                    disabled={isTeacherInputsLocked}
                     onChange={(e) => {
                       setTeacherSessionNote(e.target.value);
                       setIsDirty(true);
@@ -2916,7 +3027,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                         ? 'Ghi chú lý do đi muộn & phương án dạy bù giờ...'
                         : 'Ghi chú chấm công giáo viên chính buổi học này (không bắt buộc)...'
                     }
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-amber-500/60"
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 placeholder-slate-500 text-xs focus:outline-none focus:border-amber-500/60 disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -2935,6 +3046,14 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                     {secondaryTeachersLiveList.map(secItem => {
                       const secId = secItem.assignedTeacherId;
                       const st = secItem.state;
+                      const isSecSettled = isSessionSettledForTeacher(
+                        st.actualTeacherId || secId,
+                        selectedDate,
+                        selectedTermId || currentClass.term_id,
+                        currentClass.id,
+                        store
+                      );
+                      const isSecLocked = isAttendanceLocked || isSecSettled;
                       return (
                         <div
                           key={secId}
@@ -2950,6 +3069,11 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                                 <span className="text-[10px] text-slate-400 font-normal">
                                   ({(secItem.assignedTeacherObj?.type || secItem.assignedTeacherObj?.teacher_type) === 'partner' ? 'Đối tác' : (secItem.assignedTeacherObj?.type || secItem.assignedTeacherObj?.teacher_type) === 'visiting' ? 'Thỉnh giảng' : 'Cơ hữu'})
                                 </span>
+                                {isSecSettled && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[9px] font-bold">
+                                    Đã quyết toán
+                                  </span>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2969,7 +3093,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                                 <button
                                   key={m}
                                   type="button"
-                                  disabled={isAttendanceLocked}
+                                  disabled={isSecLocked}
                                   onClick={() => {
                                     setSecondaryTeacherStates(prev => ({
                                       ...prev,
@@ -3001,7 +3125,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                             {st.mode === 'substitute' && (
                               <select
                                 value={st.actualTeacherId}
-                                disabled={isAttendanceLocked}
+                                disabled={isSecLocked}
                                 onChange={(e) => {
                                   const nextActual = e.target.value;
                                   setSecondaryTeacherStates(prev => ({
@@ -3053,12 +3177,37 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
           </div>
         )}
 
-        {currentClass && !isUpcomingClass && isEndedClass && (
-          <div className="mt-3 px-4 py-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center gap-2.5 text-amber-200 text-xs font-semibold">
-            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>
-              Lớp đã kết thúc – bạn đang chỉnh sửa điểm danh lịch sử ({formatDateVN(currentClassBounds?.startDate)} &rarr; {formatDateVN(currentClassBounds?.endDate)}).
-            </span>
+        {currentClass && !isUpcomingClass && isEndedClass && backfillAccess.bannerTone !== 'none' && (
+          <div
+            className={`mt-3 px-4 py-3 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs font-semibold ${
+              backfillAccess.bannerTone === 'locked'
+                ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                : backfillAccess.bannerTone === 'super_admin_override'
+                ? 'bg-purple-500/15 border-purple-500/40 text-purple-200'
+                : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+            }`}
+          >
+            <div className="flex items-center gap-2.5">
+              {backfillAccess.bannerTone === 'locked' ? (
+                <Lock className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : backfillAccess.bannerTone === 'super_admin_override' ? (
+                <ShieldCheck className="w-4 h-4 text-purple-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              )}
+              <span>{backfillAccess.bannerMessage}</span>
+            </div>
+
+            {backfillAccess.requiresSuperAdminUnlock && (
+              <button
+                type="button"
+                onClick={() => setSuperAdminUnlocked(true)}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs inline-flex items-center gap-1.5 shrink-0 transition-colors"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>Mở chỉnh sửa</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -3221,7 +3370,10 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
             <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
-                  <span>Sổ Điểm Danh Học Viên Ca {selectedDayLabel} ({enrolledStudents.length}/{allClassEnrollments.length} học sinh có lịch học)</span>
+                  <span>
+                    Sổ Điểm Danh Học Viên Ca {selectedDayLabel} ({enrolledStudents.length}/
+                    {enrolledStudents.length + offScheduleStudents.length} học sinh có lịch học)
+                  </span>
                   {weekdayMismatchStudentsCount > 0 && (
                     <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[11px] font-bold">
                       Đã lọc {weekdayMismatchStudentsCount} HV không thuộc lịch {selectedDayLabel}
@@ -3234,7 +3386,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                   )}
                   {droppedExcludedStudentsCount > 0 && (
                     <span className="px-2.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[11px] font-bold">
-                      {droppedExcludedStudentsCount} HV đã nghỉ / chuyển lớp
+                      {droppedExcludedStudentsCount} HV đã kết thúc / nghỉ / chuyển / hủy
                     </span>
                   )}
                 </h3>
@@ -3266,7 +3418,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               </div>
             </div>
 
-            {/* Off-Schedule / Pre-Start / Dropped Students Info Drawer */}
+            {/* Off-Schedule / Pre-Start / Dropped / Ended Students Info Drawer */}
             {offScheduleStudents.length > 0 && showOffScheduleStudents && (
               <div className="mx-4 mt-4 p-3.5 rounded-2xl bg-cyan-950/20 border border-cyan-500/30 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3284,6 +3436,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                   {offScheduleStudents.map(({ student, enrollment, reason, startDate }) => {
                     const effectiveStart = startDate || getEnrollmentStartDate(enrollment, currentClass || undefined);
                     const isBeforeJoin = reason === 'not_started' || Boolean(effectiveStart && selectedDate < effectiveStart);
+                    const isEndedOrDropped = reason === 'dropped' || reason === 'ended';
                     const statusBadge = getEnrollmentStatusDisplay(enrollment, currentClass || undefined, today, store.terms);
                     const promotedTarget = getPromotedTargetInfo(enrollment, store.enrollments, store.classes, store.promotionHistories);
                     const studentDaysText =
@@ -3302,38 +3455,53 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                             <span className="text-[10px] font-mono text-slate-400">({student.code})</span>
                           </div>
                           <div className="text-[10px] text-cyan-300 font-semibold mt-0.5">
-                            {reason === 'dropped'
-                              ? statusBadge.tone === 'transferred'
-                                ? 'Học viên đã chuyển sang lớp khác'
-                                : 'Học viên đã dừng / nghỉ học'
+                            {isEndedOrDropped
+                              ? statusBadge.label
                               : isBeforeJoin
-                              ? `Bắt đầu học từ: ${formatDateVN(effectiveStart)}`
+                              ? `Bắt đầu học từ ${formatDateVN(effectiveStart)}`
                               : reason === 'out_of_class_bounds'
-                              ? 'Ngày chọn nằm ngoài thời gian khóa học'
-                              : `Lịch cố định: Chỉ học ${studentDaysText} (${enrollment.registered_sessions} buổi)`}
+                              ? 'Ngoài thời gian khóa học'
+                              : `Chỉ học ${studentDaysText}`}
                           </div>
                           {promotedTarget && (
-                            <div className="text-[10px] text-indigo-300 font-semibold mt-0.5">
-                              Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                requestChangeWithDirtyCheck(() => {
+                                  setSelectedTermId(promotedTarget.targetClass.term_id);
+                                  setSelectedCampusId(promotedTarget.targetClass.campus_id);
+                                  setSelectedClassId(promotedTarget.targetClass.id);
+                                  onSelectClass(promotedTarget.targetClass);
+                                })
+                              }
+                              className="mt-1 inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200 underline font-semibold text-left"
+                              title="Chuyển sang lớp khóa mới của học sinh"
+                            >
+                              <span>
+                                Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
+                              </span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                            </button>
                           )}
                         </div>
                         <span className={`px-2 py-1 rounded-lg border text-[10px] font-bold shrink-0 ${
-                          reason === 'dropped'
-                            ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                          isEndedOrDropped
+                            ? statusBadge.tone === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : statusBadge.tone === 'transferred'
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
                             : isBeforeJoin
                             ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
-                            : statusBadge.tone === 'completed'
-                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
                             : 'bg-slate-800 text-slate-400 border-slate-700'
                         }`}>
-                          {reason === 'dropped'
+                          {isEndedOrDropped
                             ? statusBadge.label
                             : isBeforeJoin
-                            ? 'Chưa vào học'
+                            ? 'Chưa bắt đầu'
                             : reason === 'out_of_class_bounds'
                             ? 'Ngoài khóa'
-                            : 'Không thuộc ca'}
+                            : 'Lịch khác thứ'}
                         </span>
                       </div>
                     );
@@ -3394,14 +3562,27 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                             ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
                             : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
                         }`}>
-                          {statusDisplay.tone === 'upcoming'
-                            ? `${statusDisplay.label} – ${formatDateVN(getEnrollmentStartDate(enr, currentClass) || currentClassBounds?.startDate)}`
-                            : statusDisplay.label}
+                          {statusDisplay.label}
                         </span>
                         {promotedTarget && (
-                          <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold">
-                            Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              requestChangeWithDirtyCheck(() => {
+                                setSelectedTermId(promotedTarget.targetClass.term_id);
+                                setSelectedCampusId(promotedTarget.targetClass.campus_id);
+                                setSelectedClassId(promotedTarget.targetClass.id);
+                                onSelectClass(promotedTarget.targetClass);
+                              })
+                            }
+                            className="px-2 py-0.5 rounded-full bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold inline-flex items-center gap-1 transition-colors"
+                            title="Mở lớp khóa mới của học sinh"
+                          >
+                            <span>
+                              Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
+                            </span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </button>
                         )}
                         {isTrial && (
                           <span className="px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/40 text-[10px] font-bold flex items-center gap-1">
@@ -3686,14 +3867,27 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                               ? 'bg-purple-500/20 text-purple-300 border-purple-500/40'
                               : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
                           }`}>
-                            {statusDisplay.tone === 'upcoming'
-                              ? `${statusDisplay.label} – ${formatDateVN(getEnrollmentStartDate(enr, currentClass) || currentClassBounds?.startDate)}`
-                              : statusDisplay.label}
+                            {statusDisplay.label}
                           </span>
                           {promotedTarget && (
-                            <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold">
-                              Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
-                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                requestChangeWithDirtyCheck(() => {
+                                  setSelectedTermId(promotedTarget.targetClass.term_id);
+                                  setSelectedCampusId(promotedTarget.targetClass.campus_id);
+                                  setSelectedClassId(promotedTarget.targetClass.id);
+                                  onSelectClass(promotedTarget.targetClass);
+                                })
+                              }
+                              className="px-2 py-0.5 rounded-full bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[10px] font-bold inline-flex items-center gap-1 transition-colors"
+                              title="Mở lớp khóa mới của học sinh"
+                            >
+                              <span>
+                                Đã xếp lớp {promotedTarget.targetClass.code || promotedTarget.targetClass.name} từ {formatDateShortVN(promotedTarget.startDate)}
+                              </span>
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </button>
                           )}
                           {isTrial && (
                             <span className="px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/40 text-[10px] font-bold flex items-center gap-1">
@@ -4280,7 +4474,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
       {/* MODAL XÁC NHẬN TRƯỚC KHI LƯU ĐIỂM DANH & TÓM TẮT TÁC ĐỘNG */}
       {saveConfirmModalOpen && currentClass && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="w-full max-w-lg rounded-3xl bg-[#111827] border border-amber-500/40 p-6 shadow-2xl space-y-4">
+          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl bg-[#111827] border border-amber-500/40 p-6 shadow-2xl space-y-4">
             <div className="flex items-start justify-between border-b border-slate-800 pb-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
@@ -4289,7 +4483,7 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                 <div>
                   <h3 className="text-sm font-extrabold text-white">Xác nhận lưu buổi điểm danh</h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Lớp: <strong className="text-amber-300">{currentClass.name}</strong> &bull; Ngày: <strong className="text-white">{selectedDate}</strong>
+                    Lớp: <strong className="text-amber-300">{currentClass.name}</strong> &bull; Ngày: <strong className="text-white">{formatDateVN(selectedDate)}</strong>
                   </p>
                 </div>
               </div>
@@ -4310,16 +4504,13 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                     Ngày này đã có điểm danh (lưu bởi {saveImpactSummary.savedBy}, lúc {saveImpactSummary.savedAtFormatted || 'trước đó'}). Ghi đè?
                   </div>
                   <div className="text-[11px] text-rose-300/80 mt-0.5">
-                    Dữ liệu điểm danh mới sẽ cập nhật ghi đè lên bản ghi buổi học ngày {selectedDate}.
+                    Dữ liệu điểm danh mới sẽ cập nhật ghi đè lên bản ghi buổi học ngày {formatDateVN(selectedDate)}.
                   </div>
                 </div>
               </div>
             )}
 
-            <div className="space-y-2.5 text-xs">
-              <div className="font-bold text-slate-300 uppercase tracking-wider text-[11px]">
-                Tóm tắt tác động khi lưu điểm danh:
-              </div>
+            <div className="space-y-3 text-xs">
               <div className="grid grid-cols-3 gap-2">
                 <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-center">
                   <div className="text-[10px] text-emerald-300 uppercase font-bold">Có mặt</div>
@@ -4335,24 +4526,185 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
                 </div>
               </div>
 
-              <div className="p-3 rounded-2xl bg-slate-900/90 border border-slate-800 space-y-1.5 text-slate-300">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Số ghi danh đổi trạng thái (Học thử &rarr; Chính thức):</span>
-                  <strong className="text-amber-300 font-mono">{saveImpactSummary.enrollmentsChangedCount} ghi danh</strong>
+              {/* HỘP TÁC ĐỘNG (IMPACT PREVIEW BOX) */}
+              <div className="p-3.5 rounded-2xl bg-slate-900/95 border border-slate-700/80 space-y-2.5">
+                <div className="font-extrabold text-amber-300 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>Tác động</span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Số hóa đơn bị ảnh hưởng (Kích hoạt thu phí):</span>
-                  <strong className="text-cyan-300 font-mono">{saveImpactSummary.affectedInvoicesCount} hóa đơn</strong>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Bản ghi chấm công GV ({actualTeacherObj?.name || 'GV'}):</span>
-                  <strong className="text-emerald-400 font-mono">
-                    {teacherMode === 'absent'
-                      ? 'Vắng mặt (0 tiết)'
-                      : `${teacherMode === 'substitute' ? 'Dạy thay' : teacherMode === 'late' ? 'Đi muộn' : 'Đúng giờ'} (${teacherPeriodsCount} tiết)`}
+
+                {/* Bánh sữa */}
+                <div className="flex items-center justify-between text-slate-300">
+                  <span className="text-slate-400">Suất bánh sữa buổi học:</span>
+                  <strong className="font-mono text-amber-300">
+                    Định mức {backfillPreview?.snackImpact.newAllocated ?? totalRoyalCount} &bull; Tiêu thụ{' '}
+                    {backfillPreview?.snackImpact.newConsumed ?? liveConsumed} &bull; Hoàn{' '}
+                    {backfillPreview?.snackImpact.newReturned ?? liveReturned} suất
                   </strong>
                 </div>
+
+                {/* Thù lao giáo viên */}
+                <div className="flex items-center justify-between text-slate-300">
+                  <span className="text-slate-400">
+                    Chấm công GV ({actualTeacherObj?.name || 'GV'}):
+                  </span>
+                  {primaryTeacherSettled ? (
+                    <span className="text-rose-300 font-bold">Đã quyết toán (Giữ nguyên)</span>
+                  ) : (
+                    <strong className="text-emerald-400 font-mono">
+                      {teacherMode === 'absent'
+                        ? 'Vắng mặt (0 tiết)'
+                        : `${teacherMode === 'substitute' ? 'Dạy thay' : teacherMode === 'late' ? 'Đi muộn' : 'Đúng giờ'} (${teacherPeriodsCount} tiết)`}
+                      {backfillPreview?.teacherDiff && backfillPreview.teacherDiff.payoutDelta !== 0 && (
+                        <span className="ml-1.5 text-amber-300">
+                          ({formatVND(backfillPreview.teacherDiff.oldPayout)} &rarr; {formatVND(backfillPreview.teacherDiff.newPayout)})
+                        </span>
+                      )}
+                    </strong>
+                  )}
+                </div>
+
+                {/* Học thử -> Chính thức */}
+                {saveImpactSummary.enrollmentsChangedCount > 0 && (
+                  <div className="flex items-center justify-between text-slate-300">
+                    <span className="text-slate-400">Ghi danh học thử cập nhật:</span>
+                    <strong className="text-amber-300 font-mono">{saveImpactSummary.enrollmentsChangedCount} ghi danh</strong>
+                  </div>
+                )}
+
+                {/* Phiếu bảo lưu */}
+                {backfillPreview && backfillPreview.creditImpacts.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-bold text-cyan-300">Phiếu bảo lưu (&ge; 3 buổi vắng CP liên tiếp):</div>
+                    {backfillPreview.creditImpacts.map(ci => (
+                      <div key={ci.creditId} className="p-2 rounded-xl bg-slate-950 border border-slate-800 text-[11px] space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-white">
+                            {ci.studentName} ({ci.creditCode})
+                          </span>
+                          <span className={`font-bold ${
+                            ci.action === 'create'
+                              ? 'text-emerald-400'
+                              : ci.action === 'cancel'
+                              ? 'text-rose-400'
+                              : 'text-amber-400'
+                          }`}>
+                            {ci.action === 'create'
+                              ? `Tạo mới ${ci.newCount}b (${formatVND(ci.newAmount)})`
+                              : ci.action === 'cancel'
+                              ? `Hủy bảo lưu (${ci.oldCount}b -> ${ci.newCount}b)`
+                              : `Cập nhật ${ci.oldCount}b -> ${ci.newCount}b (${formatVND(ci.newAmount)})`}
+                          </span>
+                        </div>
+                        {ci.crossTermSplit && (
+                          <div className="text-[10px] text-indigo-300">
+                            Phân bổ liên khóa: {ci.crossTermSplit.primaryTermName}: {ci.crossTermSplit.primarySessions}b ({formatVND(ci.crossTermSplit.primaryAmount)}) &bull;{' '}
+                            {ci.crossTermSplit.spanningTermName || 'Khóa sau'}: {ci.crossTermSplit.spanningSessions}b ({formatVND(ci.crossTermSplit.spanningAmount)})
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Cảnh báo phiếu bảo lưu đã cấn trừ */}
+                {backfillPreview && backfillPreview.redeemedWarnings.length > 0 && (
+                  <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 space-y-2">
+                    <div className="font-extrabold text-rose-300 text-[11px] flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>Cảnh báo: Phiếu bảo lưu đã cấn trừ vào hóa đơn khóa sau — không tự động sửa!</span>
+                    </div>
+                    {backfillPreview.redeemedWarnings.map(rw => (
+                      <div key={rw.creditId} className="text-[11px] text-rose-200">
+                        &bull; HS <strong>{rw.studentName}</strong> ({rw.creditCode}): Đã cấn trừ vào hóa đơn{' '}
+                        <strong className="text-white">{rw.affectedInvoiceCode}</strong> (Lớp{' '}
+                        <strong className="text-white">{rw.affectedClassName}</strong>) — ({rw.oldCount}b &rarr; {rw.newCount}b)
+                      </div>
+                    ))}
+                    {currentUser?.role === 'super_admin' ? (
+                      <label className="flex items-start gap-2 pt-1 cursor-pointer text-[11px] text-amber-200 font-semibold">
+                        <input
+                          type="checkbox"
+                          checked={allowRedeemedCreditOverride}
+                          onChange={(e) => setAllowRedeemedCreditOverride(e.target.checked)}
+                          className="mt-0.5 rounded border-amber-500 bg-slate-950"
+                        />
+                        <span>Xác nhận Quản trị cấp cao: Cho phép ghi đè phiếu bảo lưu đã cấn trừ vào hóa đơn trên.</span>
+                      </label>
+                    ) : (
+                      <div className="text-[11px] text-rose-300 font-semibold">
+                        Chỉ Quản trị cấp cao mới có quyền xác nhận ghi đè phiếu bảo lưu đã cấn trừ.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Hóa đơn bị ảnh hưởng */}
+                {backfillPreview && backfillPreview.invoiceImpacts.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-bold text-cyan-300">Hóa đơn học phí bị ảnh hưởng:</div>
+                    {backfillPreview.invoiceImpacts.map(inv => (
+                      <div key={inv.invoiceId} className="p-2 rounded-xl bg-slate-950 border border-slate-800 text-[11px] space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-white">
+                            {inv.invoiceCode} — {inv.studentName} ({inv.className})
+                          </span>
+                          {inv.isPaidLocked ? (
+                            <span className="text-rose-400 font-extrabold">
+                              Đã thu đủ (Khóa số tiền) &bull; Chênh lệch cần xử lý: {formatVND(inv.discrepancyAmount)}
+                            </span>
+                          ) : (
+                            <span className="text-cyan-300 font-bold">
+                              Phải thu: {formatVND(inv.oldNetPayable)} &rarr; {formatVND(inv.newNetPayable)}
+                            </span>
+                          )}
+                        </div>
+                        {inv.crossTermSplit && (
+                          <div className="text-[10px] text-indigo-300">
+                            Phân bổ liên khóa: {inv.crossTermSplit.primaryTermName}: {formatVND(inv.crossTermSplit.primaryAmount)} &bull;{' '}
+                            {inv.crossTermSplit.spanningTermName || 'Khóa sau'}: {formatVND(inv.crossTermSplit.spanningAmount)}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    {backfillPreview.totalDiscrepancyToHandle !== 0 && (
+                      <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 font-extrabold text-[11px] flex items-center justify-between">
+                        <span>Tổng chênh lệch hóa đơn đã thu cần kế toán xử lý:</span>
+                        <span className="font-mono">{formatVND(backfillPreview.totalDiscrepancyToHandle)}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {/* Lý do nhập bù / chỉnh sửa lịch sử */}
+              {backfillPreview?.isEmptySessionBeforeSave && isEndedClass && (
+                <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 font-semibold">
+                  Buổi học khóa cũ chưa có dữ liệu: Lý do ghi nhận tự động = <strong>&ldquo;Nhập bù dữ liệu cũ&rdquo;</strong>
+                </div>
+              )}
+
+              {backfillPreview?.requiresReason && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-bold text-amber-300">
+                      Lý do chỉnh sửa điểm danh khóa đã kết thúc (bắt buộc &ge; 10 ký tự) *
+                    </label>
+                    <span className={`text-[10px] font-mono font-bold ${
+                      editReasonInput.trim().length >= 10 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}>
+                      {editReasonInput.trim().length}/10 ký tự
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={editReasonInput}
+                    onChange={(e) => setEditReasonInput(e.target.value)}
+                    placeholder="Nhập lý do chi tiết (tối thiểu 10 ký tự) để lưu vào nhật ký chỉnh sửa..."
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-amber-500/40 text-white text-xs placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
@@ -4365,11 +4717,71 @@ export const AttendanceTab: React.FC<AttendanceTabProps> = ({
               </button>
               <button
                 type="button"
+                disabled={
+                  Boolean(backfillPreview?.requiresReason && editReasonInput.trim().length < 10) ||
+                  Boolean(backfillPreview?.hasRedeemedWarningBlocking)
+                }
                 onClick={executeSaveAttendance}
-                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold shadow-lg shadow-amber-500/20 transition-all flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs font-extrabold shadow-lg shadow-amber-500/20 transition-all flex items-center gap-1.5"
               >
                 <Check className="w-4 h-4 text-slate-950" />
                 <span>{saveImpactSummary.hasExistingSession ? 'Xác Nhận Ghi Đè & Lưu' : 'Xác Nhận Lưu Điểm Danh'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL MỞ LẠI QUYẾT TOÁN LƯƠNG GIÁO VIÊN (CHỈ SUPER ADMIN) */}
+      {reopenPayrollModalOpen && currentClass && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-3xl bg-[#111827] border border-amber-500/40 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                <Unlock className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-extrabold text-white">Mở lại quyết toán thù lao giáo viên</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  GV: <strong className="text-amber-300">{actualTeacherObj?.name || existingPrimaryTeacherIdForLock}</strong> &bull; Ngày{' '}
+                  <strong className="text-white">{formatDateVN(selectedDate)}</strong>
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-bold text-slate-200">Lý do mở lại quyết toán (&ge; 10 ký tự) *</label>
+                <span className={`text-[10px] font-mono font-bold ${
+                  reopenPayrollReason.trim().length >= 10 ? 'text-emerald-400' : 'text-rose-400'
+                }`}>
+                  {reopenPayrollReason.trim().length}/10
+                </span>
+              </div>
+              <textarea
+                rows={3}
+                value={reopenPayrollReason}
+                onChange={(e) => setReopenPayrollReason(e.target.value)}
+                placeholder="Nhập lý do mở lại kỳ quyết toán đã chốt (tối thiểu 10 ký tự)..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setReopenPayrollModalOpen(false)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={reopenPayrollReason.trim().length < 10}
+                onClick={handleConfirmReopenPayroll}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs font-extrabold"
+              >
+                Xác nhận mở lại
               </button>
             </div>
           </div>

@@ -1608,6 +1608,11 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
     return matchesCategory && matchesQuery;
   });
 
+  // Quyền chỉnh sửa hạn nhập bù điểm danh (chỉ Quản trị cấp cao hoặc Quản lý cơ sở)
+  const effectiveUserRole = currentUser?.role || currentRole;
+  const canEditBackfillUntil =
+    effectiveUserRole === 'super_admin' || effectiveUserRole === 'campus_manager';
+
   // Term Modal (Create / Edit)
   const [showTermModal, setShowTermModal] = useState<boolean>(false);
   const [editingTerm, setEditingTerm] = useState<AcademicTerm | null>(null);
@@ -1617,6 +1622,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
     academic_year: '2026-2027',
     start_date: '2026-09-01',
     end_date: '2026-12-15',
+    backfill_until: '',
     status: 'draft' as TermStatus,
     description: '',
   });
@@ -1630,6 +1636,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
     academic_year: '2026-2027',
     start_date: '2027-01-05',
     end_date: '2027-05-20',
+    backfill_until: '',
     status: 'draft' as TermStatus,
     description: '',
   });
@@ -1864,6 +1871,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
             academic_year: t.academic_year || '2026-2027',
             start_date: t.start_date,
             end_date: t.end_date,
+            backfill_until: t.backfill_until || null,
             is_active: t.is_active ?? (t.status === 'open_enrollment' || t.status === 'in_progress'),
             status: t.status || 'open_enrollment',
             description: t.description || '',
@@ -2123,6 +2131,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               name: t.name,
               start_date: t.start_date,
               end_date: t.end_date,
+              backfill_until: t.backfill_until || null,
               status: t.status || 'active',
               is_active: t.is_active !== false
             }));
@@ -2229,7 +2238,9 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               student_id: e.student_id,
               class_id: e.class_id,
               registered_sessions: e.registered_sessions || 24,
-              joined_date: e.joined_date || getTodayVNISO(),
+              joined_date: e.joined_date || e.start_date || '',
+              ended_on: e.ended_on || null,
+              end_reason: e.end_reason || null,
               enrolled_days_of_week: e.enrolled_days_of_week || ['T2', 'T4'],
               is_partial_schedule: Boolean(e.is_partial_schedule),
               is_trial: Boolean(e.is_trial),
@@ -3552,6 +3563,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                         academic_year: '2026-2027',
                         start_date: getTodayVNISO(),
                         end_date: addDaysVNISO(90),
+                        backfill_until: '',
                         status: 'draft',
                         description: '',
                       });
@@ -3573,6 +3585,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                         academic_year: '2026-2027',
                         start_date: getTodayVNISO(),
                         end_date: addDaysVNISO(100),
+                        backfill_until: '',
                         status: 'open_enrollment',
                         description: '',
                       });
@@ -3643,6 +3656,19 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                           <p className="text-xs text-slate-400 mt-0.5">
                             Năm học: <strong className="text-slate-300">{term.academic_year}</strong> &bull; {formatDateVN(term.start_date)} &rarr; {formatDateVN(term.end_date)}
                           </p>
+                          <div className="mt-1.5 flex items-center gap-1.5 flex-wrap text-[11px]">
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-semibold ${
+                              term.backfill_until
+                                ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                                : 'bg-slate-900 text-slate-400 border-slate-800'
+                            }`}>
+                              <Clock className="w-3 h-3" />
+                              <span>
+                                Hạn nhập bù điểm danh:{' '}
+                                {term.backfill_until ? formatDateVN(term.backfill_until) : 'Chưa thiết lập'}
+                              </span>
+                            </span>
+                          </div>
                           {term.description && (
                             <p className="text-[11px] text-slate-400 mt-1 italic">{term.description}</p>
                           )}
@@ -3696,6 +3722,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                                     academic_year: term.academic_year || '2026-2027',
                                     start_date: term.start_date,
                                     end_date: term.end_date,
+                                    backfill_until: term.backfill_until || null,
                                     is_active: isActive,
                                     status: newStatus,
                                     description: term.description || '',
@@ -3746,6 +3773,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                                 academic_year: term.academic_year,
                                 start_date: term.start_date,
                                 end_date: term.end_date,
+                                backfill_until: '',
                                 status: 'draft',
                                 description: `Nhân bản từ ${term.name}`,
                               });
@@ -3766,6 +3794,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                                 academic_year: term.academic_year,
                                 start_date: term.start_date,
                                 end_date: term.end_date,
+                                backfill_until: term.backfill_until || '',
                                 status: term.status,
                                 description: term.description || '',
                               });
@@ -5324,7 +5353,14 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                 e.preventDefault();
                 if (!cloneFormData.code || !cloneFormData.name) return;
 
-                const { updatedStore, newTermId } = cloneTermConfiguration(cloneSourceTermId, cloneFormData, store);
+                const effectiveCloneBackfillUntil = canEditBackfillUntil
+                  ? cloneFormData.backfill_until || null
+                  : null;
+                const { updatedStore, newTermId } = cloneTermConfiguration(
+                  cloneSourceTermId,
+                  { ...cloneFormData, backfill_until: effectiveCloneBackfillUntil },
+                  store
+                );
                 onUpdateStore(() => updatedStore);
                 setSelectedConfigTermId(newTermId);
                 setShowCloneModal(false);
@@ -5339,6 +5375,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                       academic_year: cloneFormData.academic_year || '2026-2027',
                       start_date: cloneFormData.start_date,
                       end_date: cloneFormData.end_date,
+                      backfill_until: effectiveCloneBackfillUntil,
                       is_active: cloneFormData.status === 'open_enrollment' || cloneFormData.status === 'in_progress',
                       status: cloneFormData.status || 'draft',
                       description: cloneFormData.description || '',
@@ -5425,6 +5462,35 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
               </div>
 
               <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-slate-400 font-medium">
+                    Hạn nhập bù điểm danh (để trống nếu khóa nhập bù ngay khi kết thúc)
+                  </label>
+                  {canEditBackfillUntil && cloneFormData.backfill_until && (
+                    <button
+                      type="button"
+                      onClick={() => setCloneFormData({ ...cloneFormData, backfill_until: '' })}
+                      className="text-[10px] text-rose-400 hover:text-rose-300 font-semibold"
+                    >
+                      Xóa hạn
+                    </button>
+                  )}
+                </div>
+                <DateInputVN
+                  value={cloneFormData.backfill_until}
+                  disabled={!canEditBackfillUntil}
+                  onChange={(iso) => setCloneFormData({ ...cloneFormData, backfill_until: iso })}
+                  placeholder="DD/MM/YYYY (có thể để trống)"
+                  className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-cyan-500 disabled:opacity-50"
+                />
+                {!canEditBackfillUntil && (
+                  <p className="text-[10px] text-amber-400/90 mt-1">
+                    Chỉ Quản trị cấp cao hoặc Quản lý cơ sở mới được thiết lập hạn nhập bù.
+                  </p>
+                )}
+              </div>
+
+              <div>
                 <label className="block text-slate-400 font-medium mb-1">Trạng thái ban đầu</label>
                 <select
                   value={cloneFormData.status}
@@ -5486,6 +5552,9 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
 
                 const termId = editingTerm ? editingTerm.id : (termFormData.code ? `term_${termFormData.code.toLowerCase().replace(/[^a-z0-9_]/g, '_')}` : `term_${Date.now()}`);
                 const isActive = termFormData.status === 'open_enrollment' || termFormData.status === 'in_progress';
+                const effectiveBackfillUntil = canEditBackfillUntil
+                  ? termFormData.backfill_until || null
+                  : editingTerm?.backfill_until || null;
                 const termPayload = {
                   id: termId,
                   code: termFormData.code.trim().toUpperCase(),
@@ -5493,6 +5562,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                   academic_year: termFormData.academic_year || '2026-2027',
                   start_date: termFormData.start_date,
                   end_date: termFormData.end_date,
+                  backfill_until: effectiveBackfillUntil,
                   is_active: isActive,
                   status: termFormData.status || 'recruiting',
                   description: termFormData.description || '',
@@ -5525,6 +5595,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                         ? { 
                             ...t, 
                             ...termFormData,
+                            backfill_until: effectiveBackfillUntil,
                             code: termFormData.code.trim().toUpperCase(),
                             name: termFormData.name.trim(),
                             is_active: isActive,
@@ -5536,6 +5607,7 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                   const newTerm: AcademicTerm = {
                     id: termId,
                     ...termFormData,
+                    backfill_until: effectiveBackfillUntil,
                     code: termFormData.code.trim().toUpperCase(),
                     name: termFormData.name.trim(),
                     is_active: isActive,
@@ -5626,6 +5698,35 @@ export const SettingsDataTab: React.FC<SettingsDataTabProps> = ({
                     className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-amber-500"
                   />
                 </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-slate-400 font-medium">
+                    Hạn nhập bù điểm danh (có thể để trống)
+                  </label>
+                  {canEditBackfillUntil && termFormData.backfill_until && (
+                    <button
+                      type="button"
+                      onClick={() => setTermFormData({ ...termFormData, backfill_until: '' })}
+                      className="text-[10px] text-rose-400 hover:text-rose-300 font-semibold"
+                    >
+                      Xóa hạn
+                    </button>
+                  )}
+                </div>
+                <DateInputVN
+                  value={termFormData.backfill_until}
+                  disabled={!canEditBackfillUntil}
+                  onChange={(iso) => setTermFormData({ ...termFormData, backfill_until: iso })}
+                  placeholder="DD/MM/YYYY (bỏ trống nếu không mở nhập bù)"
+                  className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-amber-500 disabled:opacity-50"
+                />
+                {!canEditBackfillUntil && (
+                  <p className="text-[10px] text-amber-400/90 mt-1">
+                    Chỉ Quản trị cấp cao hoặc Quản lý cơ sở mới được chỉnh sửa hạn nhập bù điểm danh.
+                  </p>
+                )}
               </div>
 
               <div>

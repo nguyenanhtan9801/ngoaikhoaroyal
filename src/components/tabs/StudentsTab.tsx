@@ -1774,6 +1774,7 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
     const enr = store.enrollments.find(e => e.id === enrollmentId);
     if (!enr) return;
 
+    const dropDateISO = getTodayVNISO();
     const client = getSupabaseClient() || supabase;
     if (client) {
       const { error: enrErr } = await client
@@ -1783,6 +1784,8 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
           trial_attended: true,
           trial_outcome: 'dropped',
           trial_notes: notes || 'Học sinh dừng học sau buổi thử 1 (Trial Dropped)',
+          ended_on: dropDateISO,
+          end_reason: 'dropped',
         })
         .eq('id', enrollmentId);
 
@@ -1826,7 +1829,10 @@ export const StudentsTab: React.FC<StudentsTabProps> = ({
                 trial_attended: true,
                 trial_completed_action: 'dropped',
                 trial_outcome: 'dropped', 
-                trial_notes: notes || 'Học sinh dừng học sau buổi thử 1 (Trial Dropped)' 
+                trial_notes: notes || 'Học sinh dừng học sau buổi thử 1 (Trial Dropped)',
+                dropped_date: dropDateISO,
+                ended_on: dropDateISO,
+                end_reason: 'dropped',
               } 
             : e
         ),

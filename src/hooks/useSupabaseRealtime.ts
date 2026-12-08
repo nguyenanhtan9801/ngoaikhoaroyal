@@ -602,11 +602,13 @@ export function useSupabaseRealtime({
 
       // Chỉ đăng ký các bảng vận hành thực sự cần cập nhật trực tiếp theo vai trò
       const baseRealtimeTables = [
+        'academic_terms',
         'extracurricular_classes',
         'enrollments',
         'attendance_records',
         'teacher_work_sessions',
         'teacher_checkins',
+        'attendance_edit_log',
         'profiles',
       ];
       const staffExtraTables =

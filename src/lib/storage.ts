@@ -367,6 +367,7 @@ export function getInitialStore(): AppStore {
     parentRegistrations: [],
     notifications: [],
     auditLogs: [],
+    attendanceEditLogs: [],
     promotionHistories: [],
     telecomConfig: {
       zaloZnsEnabled: true,
@@ -765,6 +766,7 @@ export function loadStore(): AppStore {
     ).map((t: AcademicTerm) => ({
       ...t,
       status: t.status || (t.is_active ? 'open_enrollment' : 'draft'),
+      backfill_until: t.backfill_until ?? null,
     }));
 
     const subjectCategories: SubjectCategory[] =
@@ -889,6 +891,7 @@ export function loadStore(): AppStore {
       parentRegistrations: Array.isArray(parsed.parentRegistrations) ? parsed.parentRegistrations : [],
       notifications: Array.isArray(parsed.notifications) ? parsed.notifications : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+      attendanceEditLogs: Array.isArray(parsed.attendanceEditLogs) ? parsed.attendanceEditLogs : [],
       promotionHistories: Array.isArray(parsed.promotionHistories) ? parsed.promotionHistories : [],
       supabaseConfig,
     };
@@ -996,6 +999,7 @@ function prepareStoreForStorage(store: AppStore, aggressiveLevel = 0): AppStore 
     invoices: sanitizedInvoices,
     parentRegistrations: sanitizedRegistrations,
     notifications: sanitizedNotifications,
+    attendanceEditLogs: (store.attendanceEditLogs || []).slice(-(aggressiveLevel === 0 ? 150 : 40)),
     promotionHistories: (store.promotionHistories || []).slice(0, aggressiveLevel === 0 ? 100 : 30),
   };
 }
@@ -1314,6 +1318,7 @@ export function cloneTermConfiguration(
     academic_year: string;
     start_date: string;
     end_date: string;
+    backfill_until?: string | null;
     status?: TermStatus;
     description?: string;
   },
@@ -1327,6 +1332,7 @@ export function cloneTermConfiguration(
     academic_year: newTermData.academic_year,
     start_date: newTermData.start_date,
     end_date: newTermData.end_date,
+    backfill_until: newTermData.backfill_until || null,
     is_active: newTermData.status === 'open_enrollment' || newTermData.status === 'in_progress',
     status: newTermData.status || 'draft',
     description: newTermData.description || `Nhân bản từ khóa ${fromTermId}`,
@@ -1490,6 +1496,8 @@ const ENROLLMENT_STATUS_PRIORITY: Record<string, number> = {
   transferred: 3,
   dropped: 2,
   trial_dropped: 1,
+  canceled: 0,
+  cancelled: 0,
 };
 
 /**
@@ -1564,35 +1572,56 @@ export type EnrollmentDisplayTone =
   | 'upcoming';
 
 export function getEnrollmentStatusDisplay(
-  enr: Pick<Enrollment, 'status' | 'joined_date' | 'start_date'> | undefined,
+  enr: Pick<Enrollment, 'status' | 'joined_date' | 'start_date' | 'end_reason' | 'ended_on'> | undefined,
   cls: Pick<ExtracurricularClass, 'start_date' | 'end_date' | 'term_id' | 'status'> | undefined,
   todayStr?: string,
   terms: AcademicTerm[] = []
 ): { label: string; tone: EnrollmentDisplayTone } {
+  const endReason = enr?.end_reason;
+  if (endReason === 'promoted') {
+    return { label: 'Đã lên lớp khóa mới', tone: 'completed' };
+  }
+  if (endReason === 'finished') {
+    return { label: 'Kết thúc khóa', tone: 'completed' };
+  }
+  if (endReason === 'dropped') {
+    return { label: 'Đã nghỉ học', tone: 'dropped' };
+  }
+  if (endReason === 'transferred') {
+    return { label: 'Đã chuyển lớp', tone: 'transferred' };
+  }
+  if (endReason === 'canceled') {
+    return { label: 'Đã hủy ghi danh', tone: 'dropped' };
+  }
+
   const status = String(enr?.status || 'active');
-  if (status === 'dropped' || status === 'trial_dropped' || status === 'cancelled' || status === 'canceled') {
-    return { label: 'Đã nghỉ', tone: 'dropped' };
+  if (status === 'cancelled' || status === 'canceled') {
+    return { label: 'Đã hủy ghi danh', tone: 'dropped' };
+  }
+  if (status === 'dropped' || status === 'trial_dropped') {
+    return { label: 'Đã nghỉ học', tone: 'dropped' };
   }
   if (status === 'transferred') {
     return { label: 'Đã chuyển lớp', tone: 'transferred' };
   }
   if (status === 'completed') {
-    return { label: 'Đã hoàn thành', tone: 'completed' };
+    return { label: 'Kết thúc khóa', tone: 'completed' };
   }
   if (status === 'trial') {
     return { label: 'Học thử', tone: 'trial' };
   }
   const refDate = getTodayStrHoChiMinh(todayStr || new Date());
   const clsPhase = cls ? getClassPhase(cls, refDate, terms) : 'active';
-  if (clsPhase === 'upcoming') {
-    return { label: 'Sắp bắt đầu', tone: 'upcoming' };
-  }
   const enrStart = getEnrollmentStartDate(enr, cls);
-  if (enrStart && refDate < enrStart) {
-    return { label: 'Sắp bắt đầu', tone: 'upcoming' };
+  if (clsPhase === 'upcoming' || (enrStart && refDate < enrStart)) {
+    const startLabel = enrStart || (cls ? normalizeDateStr(cls.start_date) : '');
+    return {
+      label: startLabel ? `Bắt đầu học từ ${formatDateVN(startLabel)}` : 'Sắp bắt đầu',
+      tone: 'upcoming',
+    };
   }
   if (clsPhase === 'ended') {
-    return { label: 'Đã hoàn thành', tone: 'completed' };
+    return { label: 'Kết thúc khóa', tone: 'completed' };
   }
   return { label: 'Đang học', tone: 'active' };
 }

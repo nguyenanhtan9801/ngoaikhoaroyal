@@ -11,6 +11,7 @@ export type SessionExclusionReason =
   | 'weekday_mismatch'
   | 'not_started'
   | 'dropped'
+  | 'ended'
   | 'out_of_class_bounds'
   | 'cancelled';
 
@@ -18,6 +19,7 @@ export interface StudentSessionEligibilityResult {
   eligible: boolean;
   reason?: SessionExclusionReason;
   startDate?: string;
+  endedOn?: string;
 }
 
 export const JS_DAY_TO_VN_CODE: Record<number, string> = {
@@ -120,16 +122,32 @@ export function getEnrollmentStartDate(
 }
 
 /**
- * Ngày nghỉ / chuyển lớp thực tế của enrollment (nếu có)
+ * Ngày nghỉ / chuyển lớp / kết thúc thực tế của enrollment (nếu có)
  */
 export function getEnrollmentDropDate(enr?: Enrollment | null): string {
   if (!enr) return '';
   const raw =
+    enr.ended_on ||
     (enr as any).dropped_date ||
     (enr as any).left_date ||
     (enr as any).withdrawn_date ||
     (enr as any).end_date;
   return normalizeDateStr(raw);
+}
+
+/**
+ * Lấy ngày kết thúc hiệu lực của ghi danh:
+ * ưu tiên ended_on / dropped_date / end_date trên ghi danh, fallback sang end_date của lớp hoặc khóa học.
+ */
+export function getEnrollmentEndedDate(
+  enr?: Enrollment | null,
+  cls?: Pick<ExtracurricularClass, 'start_date' | 'end_date' | 'term_id'> | null,
+  terms: AcademicTerm[] = []
+): string {
+  const explicit = getEnrollmentDropDate(enr);
+  if (explicit) return explicit;
+  if (!cls) return '';
+  return getClassEffectiveBounds(cls, terms).endDate;
 }
 
 /**
@@ -167,9 +185,10 @@ export function isEnrollmentEffectiveActive(
 /**
  * Đánh giá học viên có hợp lệ tham gia buổi học ngày `sessionDate` hay không:
  * - Học viên đã có bản ghi điểm danh ở `sessionDate` LUÔN được giữ hiển thị (`hasSavedAttendance = true`).
- * - Bao gồm `active`, `trial`, `completed` (completed KHÔNG phải nghỉ học).
- * - `dropped` / `trial_dropped` / `transferred`: chỉ hiện ở các buổi TRƯỚC ngày nghỉ (`sessionDate < dropDate`), hoặc đã có điểm danh.
- * - `sessionDate` nằm trong `[C.start_date, C.end_date]` và `sessionDate >= getEnrollmentStartDate(enr, C)`.
+ * - Bao gồm `active`, `trial`, `completed` (completed KHÔNG phải nghỉ học), với `joined_date <= D` và (`ended_on` trống hoặc `D <= ended_on`).
+ * - `canceled` / `cancelled` / `dropped` / `trial_dropped` / `transferred` hoặc `end_reason` thuộc `'dropped' | 'transferred' | 'canceled'`:
+ *   chỉ hiện ở các buổi TRƯỚC `ended_on` (`D < ended_on`), hoặc đã có điểm danh.
+ * - Dữ liệu cũ chưa có `ended_on` trên ghi danh đang/đã hoàn thành dùng `C.end_date` hoặc `term.end_date` làm cận trên.
  * - Khớp thứ trong tuần theo `enrolled_days_of_week` (hoặc `classDays` nếu rỗng).
  */
 export function evaluateStudentSessionEligibility(
@@ -182,35 +201,81 @@ export function evaluateStudentSessionEligibility(
 ): StudentSessionEligibilityResult {
   const cleanSessionDate = normalizeDateStr(sessionDate);
   if (hasSavedAttendance) {
-    return { eligible: true, startDate: getEnrollmentStartDate(enrollment, cls) };
+    return {
+      eligible: true,
+      startDate: getEnrollmentStartDate(enrollment, cls),
+      endedOn: getEnrollmentEndedDate(enrollment, cls, terms) || undefined,
+    };
   }
   if (!enrollment) {
     return { eligible: true };
   }
+
   const statusStr = String(enrollment.status || '');
-  if (statusStr === 'cancelled' || statusStr === 'canceled') {
-    return { eligible: false, reason: 'cancelled' };
-  }
-  if (
+  const endReason = enrollment.end_reason || undefined;
+  const explicitEndedOn = getEnrollmentDropDate(enrollment);
+  const classBounds = cls ? getClassEffectiveBounds(cls, terms) : { startDate: '', endDate: '' };
+  const effectiveEndedOn = explicitEndedOn || classBounds.endDate;
+  const enrStartDate = getEnrollmentStartDate(enrollment, cls);
+
+  const isEarlyExit =
+    statusStr === 'cancelled' ||
+    statusStr === 'canceled' ||
     statusStr === 'dropped' ||
     statusStr === 'trial_dropped' ||
-    statusStr === 'transferred'
-  ) {
-    const dropDate = getEnrollmentDropDate(enrollment);
-    if (!dropDate || cleanSessionDate >= dropDate) {
-      return { eligible: false, reason: 'dropped' };
+    statusStr === 'transferred' ||
+    endReason === 'dropped' ||
+    endReason === 'transferred' ||
+    endReason === 'canceled';
+
+  if (isEarlyExit) {
+    // Chỉ hiện ở các buổi TRƯỚC ended_on (D < ended_on)
+    if (!explicitEndedOn || cleanSessionDate >= explicitEndedOn) {
+      const isCancelReason =
+        statusStr === 'cancelled' ||
+        statusStr === 'canceled' ||
+        endReason === 'canceled';
+      return {
+        eligible: false,
+        reason: isCancelReason ? 'cancelled' : 'dropped',
+        startDate: enrStartDate,
+        endedOn: explicitEndedOn || undefined,
+      };
     }
   }
+
   if (cls) {
-    const { startDate, endDate } = getClassEffectiveBounds(cls, terms);
-    if ((startDate && cleanSessionDate < startDate) || (endDate && cleanSessionDate > endDate)) {
-      return { eligible: false, reason: 'out_of_class_bounds' };
+    if (
+      (classBounds.startDate && cleanSessionDate < classBounds.startDate) ||
+      (classBounds.endDate && cleanSessionDate > classBounds.endDate)
+    ) {
+      return {
+        eligible: false,
+        reason: 'out_of_class_bounds',
+        startDate: enrStartDate,
+        endedOn: effectiveEndedOn || undefined,
+      };
     }
   }
-  const enrStartDate = getEnrollmentStartDate(enrollment, cls);
+
   if (enrStartDate && cleanSessionDate < enrStartDate) {
-    return { eligible: false, reason: 'not_started', startDate: enrStartDate };
+    return {
+      eligible: false,
+      reason: 'not_started',
+      startDate: enrStartDate,
+      endedOn: effectiveEndedOn || undefined,
+    };
   }
+
+  if (effectiveEndedOn && cleanSessionDate > effectiveEndedOn) {
+    return {
+      eligible: false,
+      reason: 'ended',
+      startDate: enrStartDate,
+      endedOn: effectiveEndedOn,
+    };
+  }
+
   const effectiveStudentDays =
     enrollment.enrolled_days_of_week && enrollment.enrolled_days_of_week.length > 0
       ? enrollment.enrolled_days_of_week
@@ -220,10 +285,20 @@ export function evaluateStudentSessionEligibility(
   if (effectiveStudentDays.length > 0) {
     const dayCode = getDayCodeFromDate(cleanSessionDate);
     if (!effectiveStudentDays.includes(dayCode)) {
-      return { eligible: false, reason: 'weekday_mismatch', startDate: enrStartDate };
+      return {
+        eligible: false,
+        reason: 'weekday_mismatch',
+        startDate: enrStartDate,
+        endedOn: effectiveEndedOn || undefined,
+      };
     }
   }
-  return { eligible: true, startDate: enrStartDate };
+
+  return {
+    eligible: true,
+    startDate: enrStartDate,
+    endedOn: effectiveEndedOn || undefined,
+  };
 }
 
 export function isStudentScheduledForDate(

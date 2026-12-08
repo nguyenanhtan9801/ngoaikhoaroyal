@@ -88,6 +88,7 @@ export async function syncStoreToSupabase(
       total_weeks: t.total_weeks || 16,
       status: t.status,
       is_active: t.is_active,
+      backfill_until: t.backfill_until || null,
       description: t.description || null,
     }));
     if (termRows.length > 0) {
@@ -189,11 +190,17 @@ export async function syncStoreToSupabase(
 
     // 7. Enrollments
     onProgress?.({ currentTable: 'enrollments', progressPercent: 80 });
+    const classStartMap = new Map<string, string>();
+    (store.classes || []).forEach(c => {
+      if (c?.id && c?.start_date) classStartMap.set(c.id, c.start_date);
+    });
     const enrollmentRows = (store.enrollments || []).map(e => ({
       id: e.id,
       student_id: e.student_id,
       class_id: e.class_id,
-      joined_date: e.joined_date || '2026-09-01',
+      joined_date: e.joined_date || e.start_date || classStartMap.get(e.class_id) || '2026-09-01',
+      ...(e.ended_on !== undefined ? { ended_on: e.ended_on || null } : {}),
+      ...(e.end_reason !== undefined ? { end_reason: e.end_reason || null } : {}),
       enrolled_days_of_week: e.enrolled_days_of_week || ['T2', 'T4'],
       registered_sessions: e.registered_sessions,
       status: e.status,

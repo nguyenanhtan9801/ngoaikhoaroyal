@@ -260,6 +260,8 @@ export const ClassesTab: React.FC<ClassesTabProps> = ({
                       ? String(r.dropped_date || r.left_date || r.withdrawn_date).split('T')[0]
                       : existing?.dropped_date,
                   end_date: r.end_date ? String(r.end_date).split('T')[0] : existing?.end_date,
+                  ended_on: r.ended_on ? String(r.ended_on).split('T')[0] : existing?.ended_on ?? null,
+                  end_reason: r.end_reason ?? existing?.end_reason ?? null,
                   enrolled_days_of_week: Array.isArray(r.enrolled_days_of_week) ? r.enrolled_days_of_week : existing?.enrolled_days_of_week,
                   registered_sessions: Number(r.registered_sessions ?? existing?.registered_sessions ?? 0),
                   status: isTrial ? 'trial' : (r.status || existing?.status || 'active'),

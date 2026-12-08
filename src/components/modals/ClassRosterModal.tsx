@@ -108,13 +108,15 @@ export const ClassRosterModal: React.FC<ClassRosterModalProps> = ({
                 (r.joined_date ? String(r.joined_date).split('T')[0] : '') ||
                 (r.start_date ? String(r.start_date).split('T')[0] : '') ||
                 existing?.joined_date ||
-                todayStr,
+                (classItem?.start_date ? String(classItem.start_date).split('T')[0] : ''),
               start_date: r.start_date ? String(r.start_date).split('T')[0] : existing?.start_date,
               dropped_date:
                 (r.dropped_date || r.left_date || r.withdrawn_date)
                   ? String(r.dropped_date || r.left_date || r.withdrawn_date).split('T')[0]
                   : existing?.dropped_date,
               end_date: r.end_date ? String(r.end_date).split('T')[0] : existing?.end_date,
+              ended_on: r.ended_on ? String(r.ended_on).split('T')[0] : existing?.ended_on ?? null,
+              end_reason: r.end_reason ?? existing?.end_reason ?? null,
               enrolled_days_of_week: Array.isArray(r.enrolled_days_of_week)
                 ? r.enrolled_days_of_week
                 : existing?.enrolled_days_of_week,
@@ -132,7 +134,9 @@ export const ClassRosterModal: React.FC<ClassRosterModalProps> = ({
                 : r.status === 'dropped' ||
                   r.status === 'trial_dropped' ||
                   r.status === 'completed' ||
-                  r.status === 'transferred'
+                  r.status === 'transferred' ||
+                  r.status === 'canceled' ||
+                  r.status === 'cancelled'
                 ? r.status
                 : 'active',
               promoted_from_enrollment_id:

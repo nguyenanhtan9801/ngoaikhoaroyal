@@ -65,6 +65,7 @@ import {
   insertInvoicesToSupabaseWithRetry,
   isInvoiceCodeDuplicateError,
 } from '../../lib/invoiceCode';
+import { normalizeDateStr } from '../../utils/classLifecycle';
 
 interface ClassPromotionTabProps {
   store: AppStore;
@@ -928,7 +929,11 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
     try {
       const newEnrollments: Enrollment[] = [];
       const newInvoices: TuitionInvoice[] = [];
-      const updatedOldEnrollmentMap = new Map<string, 'completed' | 'dropped'>();
+      const updatedOldEnrollmentMap = new Map<
+        string,
+        { status: 'completed' | 'dropped'; ended_on: string; end_reason: 'promoted' | 'dropped' }
+      >();
+      const effectiveOldEndDate = normalizeDateStr(sourceEndDate) || todayDate;
       const updatedCreditsMap = new Map<
         string,
         {
@@ -992,7 +997,11 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
 
           // Chỉ đánh dấu enrollment ở lớp cũ thành 'completed' khi lớp cũ đã thực sự quá ngày kết thúc (end_date < today)
           if (isSourceClassEnded) {
-            updatedOldEnrollmentMap.set(sourceEnrollment.id, 'completed');
+            updatedOldEnrollmentMap.set(sourceEnrollment.id, {
+              status: 'completed',
+              ended_on: effectiveOldEndDate,
+              end_reason: 'promoted',
+            });
           }
 
           // Tạo hóa đơn học phí mới liên kết với màn Thu Học Phí & Mã Chuyển Khoản
@@ -1123,7 +1132,11 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
             formula_label: formulaLabel,
           });
         } else if (actionStatus === 'dropped') {
-          updatedOldEnrollmentMap.set(sourceEnrollment.id, 'dropped');
+          updatedOldEnrollmentMap.set(sourceEnrollment.id, {
+            status: 'dropped',
+            ended_on: effectiveOldEndDate,
+            end_reason: 'dropped',
+          });
           historyItems.push({
             student_id: student.id,
             student_code: student.code,
@@ -1274,7 +1287,12 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
           })),
           updated_old_enrollments: Array.from(
             updatedOldEnrollmentMap.entries()
-          ).map(([id, status]) => ({ id, status })),
+          ).map(([id, upd]) => ({
+            id,
+            status: upd.status,
+            ended_on: upd.ended_on,
+            end_reason: upd.end_reason,
+          })),
           // KHÔNG gửi invoice_code để Postgres DEFAULT next_invoice_code() tự cấp phát
           new_invoices: newInvoices.map(({ invoice_code: _omit, ...invRest }) => invRest),
           updated_credits: Array.from(updatedCreditsMap.values()),
@@ -1397,10 +1415,14 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
             }
 
             // Bước C: Cập nhật trạng thái enrollments ở lớp cũ
-            for (const [oldId, nextStatus] of updatedOldEnrollmentMap.entries()) {
+            for (const [oldId, upd] of updatedOldEnrollmentMap.entries()) {
               const { error: oldUpdErr } = await supabase
                 .from('enrollments')
-                .update({ status: nextStatus })
+                .update({
+                  status: upd.status,
+                  ended_on: upd.ended_on,
+                  end_reason: upd.end_reason,
+                })
                 .eq('id', oldId);
               if (oldUpdErr) {
                 throw new Error(
@@ -1469,9 +1491,14 @@ export const ClassPromotionTab: React.FC<ClassPromotionTabProps> = ({
       // 2. Cập nhật nguyên tử vào AppStore cục bộ
       onUpdateStore(prev => {
         const updatedEnrollments = prev.enrollments.map(e => {
-          const nextStatus = updatedOldEnrollmentMap.get(e.id);
-          if (nextStatus) {
-            return { ...e, status: nextStatus };
+          const upd = updatedOldEnrollmentMap.get(e.id);
+          if (upd) {
+            return {
+              ...e,
+              status: upd.status,
+              ended_on: upd.ended_on,
+              end_reason: upd.end_reason,
+            };
           }
           return e;
         });

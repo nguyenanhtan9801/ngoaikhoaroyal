@@ -409,6 +409,7 @@ export async function loadInitialDataSafely(
       { tableName: 'time_slots', storeKey: 'timeSlots' },
       { tableName: 'term_subjects', storeKey: 'termSubjects' },
       { tableName: 'teacher_checkins', storeKey: 'teacherCheckins' },
+      { tableName: 'attendance_edit_log', storeKey: 'attendanceEditLogs' },
     ];
 
     const allTableDefinitions = baseTableDefinitions;
@@ -492,6 +493,7 @@ export async function loadInitialDataSafely(
             end_date: t.end_date,
             is_active: t.is_active ?? (t.status === 'open_enrollment' || t.status === 'in_progress'),
             status: t.status || 'open_enrollment',
+            backfill_until: t.backfill_until ? String(t.backfill_until).split('T')[0] : null,
             description: t.description || '',
           }));
           nextStore.terms = mappedTerms;
@@ -536,6 +538,7 @@ export async function loadInitialDataSafely(
           end_date: t.end_date,
           is_active: t.is_active ?? (t.status === 'open_enrollment' || t.status === 'in_progress'),
           status: t.status || 'open_enrollment',
+          backfill_until: t.backfill_until ? String(t.backfill_until).split('T')[0] : null,
           description: t.description || '',
         }));
         nextStore.terms = mappedTerms;
@@ -612,6 +615,7 @@ export async function syncAcademicTermsFromSupabase(
         end_date: t.end_date,
         is_active: t.is_active ?? (t.status === 'open_enrollment' || t.status === 'in_progress'),
         status: t.status || 'open_enrollment',
+        backfill_until: t.backfill_until ? String(t.backfill_until).split('T')[0] : null,
         description: t.description || '',
       }));
 
